@@ -45,4 +45,7 @@ These rules apply to every session and every stage. They can only be changed by 
   - Holder spread: RugCheck `/v1/tokens/{mint}/report` (pools and burn addresses excluded). The public Solana RPC blocks `getTokenLargestAccounts` (429), and other free RPCs need sign-up — don't use them.
   - Sellable + market depth: Jupiter `lite-api.jup.ag` quotes, buy $X then sell back (round-trip). Don't compare against GeckoTerminal prices — they can be several % off.
   - Locked liquidity (part of market depth): sum of RugCheck `markets[].lp.lpLockedUSD` (burned LP, lockers, launch curves) must be ≥ `minLockedLiquidityUsd`. Uses locked dollars, not locked %, so unlocked side pools added by others don't fail good tokens.
+  - Launch curves (GeckoTerminal dex `pump-fun`, `meteora-dbc`, `raydium-launchlab`) count as fully locked — nobody can withdraw from them.
   - Missing data = treated as FAIL (unsafe), never as PASS.
+  - Background workers must record every attempt (success or failure) so one slow token can't block the queue; facts are per token across all its pools, but each page row is judged with its own row.
+- **Meme filter:** tokens whose Jupiter labels match `settings.memeFilter.hideTags` (stocks, xstocks, equities, rwa, stablecoin, lst, defi) are hidden; backup rule hides tokens with stock-style Token-2022 features (scaled UI amount, pausable).

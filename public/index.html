@@ -33,7 +33,8 @@
   .v-PASS { background:#22c55e22; color:var(--up); border:1px solid #22c55e66; }
   .v-FAIL { background:#ef444422; color:var(--down); border:1px solid #ef444466; }
   .v-CHECKING { background:#8a91a022; color:var(--muted); border:1px solid #8a91a066; }
-  .chip { display:inline-block; font-size:11px; border-radius:4px; padding:1px 5px; margin-right:3px; }
+  .chip { display:inline-block; font-size:11px; border-radius:4px; padding:1px 5px; margin-right:3px; cursor:help; }
+  .verdict { cursor:help; }
   .c-PASS { color:var(--up); } .c-FAIL { color:var(--down); } .c-CHECKING { color:var(--muted); }
   tr.main { cursor:pointer; }
   tr.detail td { background:#13161c; text-align:left; white-space:normal; padding:12px 16px; }
@@ -83,11 +84,11 @@
     <tbody id="rows"></tbody>
   </table>
 </div>
-<p class="sub">Click any row to see why it passed or failed. Checks: <b>Sell</b> = can be sold · <b>Creator</b> = no creator powers · <b>Holders</b> = spread out · <b>Depth</b> = enough locked money to exit (creator can't pull it). Limits live in settings.js.<br>
+<p class="sub">Hover over any check to see its reason, or click a row to see all four. Checks: <b>Sell</b> = can be sold · <b>Creator</b> = no creator powers · <b>Holders</b> = spread out · <b>Depth</b> = enough locked money to exit (creator can't pull it). Limits live in settings.js.<br>
 Data: GeckoTerminal, Solana public network, RugCheck, Jupiter (all free). Refreshes every 30 seconds. Red liquidity = under $5k. This page never trades.</p>
 
 <script>
-const REFRESH_MS = 30000;
+const REFRESH_MS = 10000; // check results update every 10s; new tokens are fetched about every 20s
 let view = 'new', rows = [], sortKey = 'ageMs', sortAsc = true, known = new Set();
 
 const $ = (id) => document.getElementById(id);
@@ -119,12 +120,15 @@ const expanded = new Set();
 
 function safetyCell(s) {
   const overall = (s && s.overall) || 'CHECKING';
-  const chips = CHECK_NAMES.map(([k, short]) => {
-    const st = (s && s.checks && s.checks[k] && s.checks[k].status) || 'CHECKING';
-    const mark = st === 'PASS' ? '✓' : st === 'FAIL' ? '✗' : '…';
-    return `<span class="chip c-${st}" title="${short}: ${st}">${mark} ${short}</span>`;
+  const lines = [];
+  const chips = CHECK_NAMES.map(([k, short, title]) => {
+    const c = (s && s.checks && s.checks[k]) || { status: 'CHECKING', reason: 'Waiting to start…' };
+    const mark = c.status === 'PASS' ? '✓' : c.status === 'FAIL' ? '✗' : '…';
+    if (c.status !== 'PASS') lines.push(`${title}: ${c.status}\n${c.reason}`);
+    return `<span class="chip c-${c.status}" title="${esc(`${title}: ${c.status}\n${c.reason}`)}">${mark} ${short}</span>`;
   }).join('');
-  return `<span class="verdict v-${overall}">${overall === 'CHECKING' ? 'CHECKING' : overall}</span>${chips}`;
+  const summary = lines.length ? lines.join('\n\n') : 'All four checks passed.';
+  return `<span class="verdict v-${overall}" title="${esc(summary)}">${overall}</span>${chips}`;
 }
 
 function detailRow(r) {
@@ -203,10 +207,14 @@ async function load() {
     else setTimeout(() => rows.forEach((r) => known.add(r.pool)), 5000);
     $('status').className = '';
     const count = (st) => rows.filter((r) => r.safety && r.safety.overall === st).length;
-    $('status').textContent = `${rows.length} tokens · ${count('PASS')} pass, ${count('FAIL')} fail, ${count('CHECKING')} still checking · updated ${new Date(data.updatedAt).toLocaleTimeString()} · next refresh in 30s`;
+    const hidden = data.hidden || [];
+    $('status').textContent = `${rows.length} tokens · ${count('PASS')} pass, ${count('FAIL')} fail, ${count('CHECKING')} still checking`
+      + (hidden.length ? ` · ${hidden.length} non-meme hidden` : '')
+      + ` · token list from ${new Date(data.updatedAt).toLocaleTimeString()} · checks update every 10s`;
+    $('status').title = hidden.length ? 'Hidden (not meme coins):\n' + hidden.map((h) => `${h.symbol}: ${h.why}`).join('\n') : '';
   } catch (e) {
     $('status').className = 'err';
-    $('status').textContent = 'Could not load data (' + e.message + '). Will retry in 30s.';
+    $('status').textContent = 'Could not load data (' + e.message + '). Will retry in 10s.';
   }
 }
 

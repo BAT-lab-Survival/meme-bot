@@ -100,9 +100,15 @@ const server = http.createServer(async (req, res) => {
       const view = url.searchParams.get('view') === 'trending' ? 'trending' : 'new';
       const data = await getPools(view);
       checks.track(data.rows);
-      const rows = data.rows.map((r) => ({ ...r, safety: checks.judge(r) }));
+      const hidden = [];
+      const rows = [];
+      for (const r of data.rows) {
+        const why = checks.nonMemeReason(r);
+        if (why) hidden.push({ symbol: r.symbol, why });
+        else rows.push({ ...r, safety: checks.judge(r) });
+      }
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ...data, rows, settings: checks.getSettings() }));
+      res.end(JSON.stringify({ ...data, rows, hidden, settings: checks.getSettings() }));
     } catch (err) {
       res.writeHead(502, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));

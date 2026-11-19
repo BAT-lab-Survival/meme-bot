@@ -52,6 +52,19 @@ module.exports = {
     maxRoundTripLossPercent: 6,
   },
 
+  // ---------- Meme-coin filter ----------
+  // Jupiter (free) puts labels on tokens. Tokens with any of these labels
+  // are NOT meme coins and are hidden from the website.
+  memeFilter: {
+    hideTags: [
+      'stocks', 'xstocks', 'equities', // tokenized company shares (TTWO, GMEx, ...)
+      'rwa',                           // other "real-world assets"
+      'stablecoin',                    // dollar coins like USDC
+      'lst',                           // staked-SOL tokens
+      'defi',                          // app/platform tokens (e.g. PUMP)
+    ],
+  },
+
   // ---------- How often data is re-checked (minutes) ----------
   recheck: {
     creatorPowersMinutes: 10,
