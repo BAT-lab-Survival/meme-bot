@@ -128,7 +128,9 @@ module.exports = {
     versions: {
       A: { name: 'A: Sell all at +30%', takeProfitPercent: 30 },
       B: { name: 'B: Half at +20%, rest at +50%', firstTargetPercent: 20, firstSellFraction: 0.5, secondTargetPercent: 50 },
-      C: { name: 'C: Follow the price up, sell after a 15% drop from the top', trailingDropPercent: 15 },
+      // C: the trailing sell only switches on after the trade has been up trailingStartPercent.
+      // Before that, it uses the normal stop-loss like A and B.
+      C: { name: 'C: Once up 10%, follow the price up and sell after a 15% drop from the top', trailingStartPercent: 10, trailingDropPercent: 15 },
     },
   },
 };

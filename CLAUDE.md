@@ -49,7 +49,7 @@ These rules apply to every session and every stage. They can only be changed by 
   - Missing data = treated as FAIL (unsafe), never as PASS.
   - Background workers must record every attempt (success or failure) so one slow token can't block the queue; facts are per token across all its pools, but each page row is judged with its own row.
 - **Stage 3:** Paper trading engine in `paper.js` (page: http://localhost:3000/paper). Runs in the background while the server runs; token list shared with the website via `feed.js`. Settings in `settings.js` → `paper`.
-  - 3 versions (A/B/C), same buy signals, own pretend $100 wallet each, only selling differs. Max 3 open trades, 20% stop-loss.
+  - 3 versions (A/B/C), same buy signals, own pretend $100 wallet each, only profit-taking differs. Max 3 open trades, 20% stop-loss for all. C's trailing sell (15% drop from top) only switches on after the trade has been up 10% (`trailingStartPercent`).
   - Prices = Jupiter quotes for our exact amount (exchange fees + price impact included), plus `costs.networkFeeUsd` and `costs.extraSlippagePercent` on every buy/sell. All % = what you'd get back after costs.
   - CLAUDE.md risk limits are hard-coded caps (trade ≤3%, daily ≤10%, total ≤25%); settings can only be stricter.
   - Saved to `data/paper-state.json` (atomic write) + append-only `data/trade-log.jsonl`. `data/` is git-ignored.

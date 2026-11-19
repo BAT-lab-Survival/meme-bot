@@ -245,11 +245,13 @@ async function checkExits(v, key, s, solUsd) {
         continue;
       }
     }
+    // Trailing sell: only switched on once the trade has been up at least trailingStartPercent.
+    // Until then, only the normal stop-loss (above) protects the trade, same as A and B.
     if (plan.trailingDropPercent != null && pos.peakValuePerRaw > 0) {
+      const peakPct = ((pos.peakValuePerRaw * Number(pos.rawAmount) - cost) / cost) * 100;
       const drop = (1 - perRaw / pos.peakValuePerRaw) * 100;
-      if (drop >= plan.trailingDropPercent) {
-        const peakPct = ((pos.peakValuePerRaw * Number(pos.rawAmount) - cost) / cost) * 100;
-        await paperSell(v, key, pos, 1, `Trailing stop: dropped ${drop.toFixed(1)}% from its best point (best was ${pctText(peakPct)}, now ${pctText(pct)}; limit ${plan.trailingDropPercent}% drop).`, s, solUsd);
+      if (peakPct >= (plan.trailingStartPercent || 0) && drop >= plan.trailingDropPercent) {
+        await paperSell(v, key, pos, 1, `Trailing stop: dropped ${drop.toFixed(1)}% from its best point (best was ${pctText(peakPct)}, now ${pctText(pct)}; limit ${plan.trailingDropPercent}% drop, active since it passed +${plan.trailingStartPercent || 0}%).`, s, solUsd);
       }
     }
   }
