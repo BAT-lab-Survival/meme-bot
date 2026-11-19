@@ -1,0 +1,9 @@
+{
+  "name": "meme-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Solana meme coin paper-trading bot (Stage 1: live data dashboard)",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

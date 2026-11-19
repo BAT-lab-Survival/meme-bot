@@ -1,0 +1,47 @@
+# Solana Meme Coin Trading Bot — Permanent Project Rules
+
+These rules apply to every session and every stage. They can only be changed by the owner.
+
+## The owner
+- The owner is a complete beginner on Windows. Explain everything in plain, simple language.
+- Whenever the owner needs to do something, say exactly what to do, step by step.
+
+## Scope and process
+- **Solana only.** No other blockchains.
+- **Build in stages.** Finish one stage, then STOP and wait for the owner's approval before starting the next stage.
+
+## Paper trading first
+- Paper trading means: live market data, pretend trades, **no wallet, no real money**.
+- Live trading is allowed only when ALL of these are true:
+  1. At least **200 paper trades** have been completed, AND
+  2. The bot shows a **profit on later, unseen trades** (trades not used to tune the strategy), AND
+  3. The owner has explicitly approved going live.
+
+## Risk rules (always on, in paper and live mode)
+- Each trade risks **1–3% of the wallet**.
+- **Stop new buys after a 10% loss in one day.**
+- **Every trade has a stop-loss.**
+- There is an **emergency stop** the owner can trigger at any time.
+- **Total loss shutdown at 25%:** stop buying, try to sell everything, and stay off until the owner restarts it manually.
+
+## Scam checks — every buy must pass all four
+1. **Sellable token** — the token can actually be sold (no honeypot / sell block).
+2. **Creator powers** — the creator cannot mint more tokens, freeze accounts, or otherwise control holders' tokens.
+3. **Holder spread** — tokens are not concentrated in a few wallets.
+4. **Market depth** — enough liquidity to buy and sell without huge price impact.
+
+## Security and money
+- **Never ask for, store, or print a private key or recovery (seed) phrase.**
+- **Never spend money or sign up for paid services without asking the owner first.**
+
+## Social signals
+- Signals from X (Twitter) and Telegram come in a later stage.
+- Social signals can **never override** the risk rules or the scam checks.
+
+## Stage log
+- **Stage 1:** Private local website showing live Solana meme coin data (new tokens, price, volume, liquidity, age), auto-refreshing. Free data source: GeckoTerminal public API (no key, no payment, small rate limit — page 1 every 20s, pages 2–3 every 90s). Run with `npm start` or `start.bat`, open http://localhost:3000.
+- **Stage 2:** The four scam checks shown per token on the website (PASS/FAIL + plain-words reason), in `checks.js`. Limits live in `settings.js` (re-read automatically, no restart). Free sources only:
+  - Creator powers + Token-2022 sell blocks/tax: Solana public RPC `getMultipleAccounts` (jsonParsed).
+  - Holder spread: RugCheck `/v1/tokens/{mint}/report` (pools and burn addresses excluded). The public Solana RPC blocks `getTokenLargestAccounts` (429), and other free RPCs need sign-up — don't use them.
+  - Sellable + market depth: Jupiter `lite-api.jup.ag` quotes, buy $X then sell back (round-trip). Don't compare against GeckoTerminal prices — they can be several % off.
+  - Missing data = treated as FAIL (unsafe), never as PASS.
