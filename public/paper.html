@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper Trading</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262a33; --text:#e6e8ec; --muted:#8a91a0; --up:#22c55e; --down:#ef4444; --accent:#a78bfa; --warn:#fbbf24; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui, Segoe UI, sans-serif; padding:20px; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; margin-bottom:16px; }
+  h1 { font-size:20px; margin:0; }
+  h2 { font-size:17px; margin:0; }
+  h3 { font-size:13px; margin:16px 0 6px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  a { color:var(--accent); text-decoration:none; }
+  .badge { font-size:12px; color:var(--warn); border:1px solid #fbbf2455; border-radius:999px; padding:2px 10px; margin-left:8px; }
+  .sub { color:var(--muted); font-size:12px; }
+  .up { color:var(--up); } .down { color:var(--down); }
+  button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 12px; font:inherit; cursor:pointer; }
+  #stopBtn { background:#7f1d1d; border-color:#ef4444; color:#fff; font-weight:700; padding:10px 18px; font-size:15px; }
+  #stopBtn.off { background:#14532d; border-color:#22c55e; }
+  .banner { border-radius:10px; padding:10px 14px; margin-bottom:14px; font-weight:600; }
+  .banner.stop { background:#7f1d1d55; border:1px solid #ef4444; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:16px; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:10px; margin-top:10px; }
+  .stat { border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .stat b { display:block; font-size:18px; }
+  .status { display:inline-block; font-size:12px; border-radius:6px; padding:2px 8px; margin-left:8px; border:1px solid var(--line); color:var(--muted); }
+  .status.bad { color:var(--down); border-color:#ef444466; background:#ef444422; }
+  .status.ok { color:var(--up); border-color:#22c55e66; background:#22c55e22; }
+  .status.warn { color:var(--warn); border-color:#fbbf2466; background:#fbbf2422; }
+  .wrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { padding:6px 8px; text-align:left; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12px; }
+  td.num, th.num { text-align:right; white-space:nowrap; }
+  td.reason { min-width:320px; color:#c9cdd6; }
+  .type { font-weight:700; font-size:12px; }
+  .t-BUY { color:var(--accent); } .t-SELL { color:var(--warn); } .t-INFO { color:var(--muted); }
+  .history { max-height:420px; overflow-y:auto; }
+  .empty { color:var(--muted); font-style:italic; padding:6px 0; }
+  ul.signals { margin:6px 0 0; padding-left:18px; }
+  ul.signals li { margin-bottom:4px; }
+  @media (max-width: 600px) { body { padding:12px; } td.reason { min-width:220px; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Paper Trading <span class="badge">pretend money · no wallet · no real orders</span></h1>
+    <div class="sub"><a href="/">← Token list</a> · <b>Paper Trading</b> · <span id="status">Loading…</span></div>
+  </div>
+  <button id="stopBtn" title="Halts all new buying in every version. Open trades keep their stop-loss and selling rules.">EMERGENCY STOP</button>
+</header>
+
+<div id="banner"></div>
+
+<div class="panel">
+  <h2>How it works</h2>
+  <p class="sub" id="rulesText" style="margin:6px 0 0"></p>
+  <h3>Tokens meeting the buy rule right now</h3>
+  <div id="signals" class="empty">Loading…</div>
+</div>
+
+<div id="versions"></div>
+
+<p class="sub">All money here is pretend. Prices come from real Jupiter quotes for our exact trade size, so exchange fees and price movement are included; a network fee and extra slippage (see settings.js) are added to every buy and sell. All "+%/−%" figures are what you would actually get back after these costs. Trades are saved to the <code>data</code> folder after every change. Refreshes every 5 seconds.</p>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const usd = (n) => n == null ? '–' : (n < 0 ? '−$' : '$') + Math.abs(n).toFixed(2);
+const signed = (n) => n == null ? '–' : `<span class="${n > 0 ? 'up' : n < 0 ? 'down' : ''}">${n > 0 ? '+' : n < 0 ? '−' : ''}$${Math.abs(n).toFixed(2)}</span>`;
+const pct = (n) => n == null ? '–' : `<span class="${n > 0 ? 'up' : n < 0 ? 'down' : ''}">${n > 0 ? '+' : ''}${n.toFixed(1)}%</span>`;
+const time = (iso) => { const d = new Date(iso); return d.toLocaleDateString() === new Date().toLocaleDateString() ? d.toLocaleTimeString() : d.toLocaleString(); };
+const tokenLink = (sym, pool) => pool ? `<a href="https://www.geckoterminal.com/solana/pools/${esc(pool)}" target="_blank" rel="noopener">${esc(sym)}</a>` : esc(sym || '');
+let emergency = false;
+
+async function post(path, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-owner': 'yes' }, body: JSON.stringify(body) });
+  if (!res.ok) alert('That did not work (' + res.status + '). Is the bot window still open?');
+  load();
+}
+
+$('stopBtn').onclick = () => {
+  if (!emergency) post('/api/paper/emergency', { on: true });
+  else if (confirm('Turn the emergency stop OFF and allow buying again?')) post('/api/paper/emergency', { on: false });
+};
+
+function statusClass(v) {
+  if (v.shutdown || v.status.startsWith('Emergency') || v.status.startsWith('Daily')) return 'bad';
+  if (v.status.startsWith('Full')) return 'warn';
+  return 'ok';
+}
+
+function openTable(v) {
+  if (!v.open.length) return '<div class="empty">No open trades.</div>';
+  return `<div class="wrap"><table>
+    <tr><th>Token</th><th>Bought</th><th class="num">Paid</th><th class="num">Worth now</th><th class="num">Now</th><th class="num">Best</th><th>Why it was bought</th></tr>
+    ${v.open.map((p) => `<tr>
+      <td>${tokenLink(p.symbol, p.pool)}${p.firstTargetDone ? '<div class="sub">half sold</div>' : ''}</td>
+      <td class="sub">${time(p.boughtAt)}</td>
+      <td class="num">${usd(p.costLeftUsd)}${p.receivedUsd ? `<div class="sub">already got ${usd(p.receivedUsd)}</div>` : ''}</td>
+      <td class="num">${p.noBuyer ? '<span class="down">no buyer!</span>' : usd(p.valueUsd)}</td>
+      <td class="num">${p.pending ? '<span class="sub">pricing…</span>' : pct(p.pct)}</td>
+      <td class="num">${pct(p.peakPct)}</td>
+      <td class="reason sub">${esc(p.buyReason)}</td>
+    </tr>`).join('')}
+  </table></div>`;
+}
+
+function historyTable(v) {
+  if (!v.events.length) return '<div class="empty">Nothing yet. The bot buys only when a token passes all 4 scam checks AND meets the buy rule, which can take a while.</div>';
+  return `<div class="wrap history"><table>
+    <tr><th>Time</th><th>Action</th><th>Token</th><th class="num">Amount</th><th class="num">Profit / loss</th><th>Reason</th></tr>
+    ${v.events.map((e) => `<tr>
+      <td class="sub">${time(e.time)}</td>
+      <td class="type t-${e.type}">${e.type === 'INFO' ? 'NOTE' : e.type}</td>
+      <td>${esc(e.symbol || '')}</td>
+      <td class="num">${e.usd != null ? usd(e.usd) : ''}</td>
+      <td class="num">${e.profitUsd != null ? signed(e.profitUsd) : ''}</td>
+      <td class="reason">${esc(e.reason)}</td>
+    </tr>`).join('')}
+  </table></div>`;
+}
+
+function versionCard(v) {
+  const pnlPct = (v.totalPnl / v.startUsd) * 100;
+  return `<div class="panel">
+    <h2>${esc(v.name)} <span class="status ${statusClass(v)}">${esc(v.status)}</span></h2>
+    ${v.shutdown ? `<p class="down">${esc(v.shutdownReason)} It tried to sell everything and will stay off until you restart it.
+      <button data-restart="${esc(v.key)}">Restart version ${esc(v.key)}</button></p>` : ''}
+    <div class="stats">
+      <div class="stat"><span class="sub">Wallet value</span><b>${usd(v.equity)}</b><span class="sub">started with ${usd(v.startUsd)}</span></div>
+      <div class="stat"><span class="sub">Cash (not in trades)</span><b>${usd(v.cash)}</b></div>
+      <div class="stat"><span class="sub">Total profit / loss after costs</span><b>${signed(v.totalPnl)}</b><span class="sub">${pct(pnlPct)} · closed trades: ${signed(v.realizedPnl)}</span></div>
+      <div class="stat"><span class="sub">Finished trades</span><b>${v.trades}</b><span class="sub">${v.tradesCurrentRules} under current settings</span></div>
+      <div class="stat"><span class="sub">Win rate</span><b>${v.winRate == null ? '–' : v.winRate.toFixed(0) + '%'}</b><span class="sub">${v.wins} won, ${v.trades - v.wins} lost</span></div>
+      <div class="stat"><span class="sub">Estimated costs paid</span><b>${usd(v.totalCosts)}</b><span class="sub">fees + price movement</span></div>
+    </div>
+    <h3>Open trades (${v.open.length})</h3>
+    ${openTable(v)}
+    <h3>History (newest first)</h3>
+    ${historyTable(v)}
+  </div>`;
+}
+
+async function load() {
+  try {
+    const res = await fetch('/api/paper');
+    const d = await res.json();
+    emergency = d.emergencyStop;
+    $('stopBtn').textContent = emergency ? 'Emergency stop is ON — click to turn off' : 'EMERGENCY STOP';
+    $('stopBtn').classList.toggle('off', emergency);
+    $('banner').innerHTML = emergency ? '<div class="banner stop">EMERGENCY STOP IS ON: no version will buy anything. Open trades still have their stop-loss and selling rules.</div>' : '';
+    const r = d.rules, e = r.entry;
+    $('rulesText').innerHTML = `Three versions watch the same tokens, each with its own pretend ${usd(d.versions[0] ? d.versions[0].startUsd : 100)} wallet. A version <b>buys</b> when a token passes all 4 scam checks, is up more than ${e.minChange5mPercent}% in 5 minutes and ${e.minChange1hPercent}–${e.maxChange1hPercent}% in 1 hour, has at least ${e.minBuySellRatio} buys per sell, and has $${e.minVolume1hUsd.toLocaleString()}+ traded in the last hour and $${e.minLiquidityUsd.toLocaleString()}+ in its pool.
+      Every trade has a <b>${r.stopLossPercent}% stop-loss</b>; at most <b>${r.maxOpenTrades}</b> open trades per version.
+      Losing <b>${r.dailyLossStopPercent}%</b> in a day stops new buys until tomorrow. Losing <b>${r.totalLossShutdownPercent}%</b> in total sells everything and switches that version off. Only the selling method differs between versions.`;
+    const g = d.engine;
+    $('signals').className = g.signals.length ? '' : 'empty';
+    $('signals').innerHTML = g.signals.length
+      ? `<ul class="signals">${g.signals.map((x) => `<li><b>${tokenLink(x.symbol, x.pool)}</b> (size ${x.size}%) — <span class="sub">${esc(x.reason)}</span></li>`).join('')}</ul>`
+      : `None right now. Watching ${g.watched} tokens; ${g.passingChecks} pass all 4 scam checks, but none of those also meet the buy rule.`;
+    $('versions').innerHTML = d.versions.map(versionCard).join('');
+    document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {
+      if (confirm(`Restart version ${b.dataset.restart}? It will start buying again with its current wallet, and shut down again if it loses ${r.totalLossShutdownPercent}% from here.`)) post('/api/paper/restart', { version: b.dataset.restart });
+    });
+    const solText = g.solUsd ? ` · SOL $${g.solUsd.toFixed(2)}` : '';
+    $('status').className = g.lastError ? 'down' : 'sub';
+    $('status').textContent = g.lastError
+      ? `Problem: ${g.lastError} (retrying)`
+      : `Engine last ran ${g.lastTickAt ? new Date(g.lastTickAt).toLocaleTimeString() : '…'}${solText}`;
+  } catch (err) {
+    $('status').className = 'down';
+    $('status').textContent = 'Could not reach the bot (' + err.message + '). Is its window still open?';
+  }
+}
+
+load();
+setInterval(load, 5000);
+</script>
+</body>
+</html>

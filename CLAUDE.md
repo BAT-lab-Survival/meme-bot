@@ -48,4 +48,11 @@ These rules apply to every session and every stage. They can only be changed by 
   - Launch curves (GeckoTerminal dex `pump-fun`, `meteora-dbc`, `raydium-launchlab`) count as fully locked — nobody can withdraw from them.
   - Missing data = treated as FAIL (unsafe), never as PASS.
   - Background workers must record every attempt (success or failure) so one slow token can't block the queue; facts are per token across all its pools, but each page row is judged with its own row.
+- **Stage 3:** Paper trading engine in `paper.js` (page: http://localhost:3000/paper). Runs in the background while the server runs; token list shared with the website via `feed.js`. Settings in `settings.js` → `paper`.
+  - 3 versions (A/B/C), same buy signals, own pretend $100 wallet each, only selling differs. Max 3 open trades, 20% stop-loss.
+  - Prices = Jupiter quotes for our exact amount (exchange fees + price impact included), plus `costs.networkFeeUsd` and `costs.extraSlippagePercent` on every buy/sell. All % = what you'd get back after costs.
+  - CLAUDE.md risk limits are hard-coded caps (trade ≤3%, daily ≤10%, total ≤25%); settings can only be stricter.
+  - Saved to `data/paper-state.json` (atomic write) + append-only `data/trade-log.jsonl`. `data/` is git-ignored.
+  - Each trade records `rulesId` (hash of the trading + scam-check settings) so "unseen" trades after a settings change can be counted separately.
+  - Emergency stop and post-shutdown restart are owner buttons (POST needs header `x-owner: yes`). Restart measures the 25% line from the wallet value at restart.
 - **Meme filter:** tokens whose Jupiter labels match `settings.memeFilter.hideTags` (stocks, xstocks, equities, rwa, stablecoin, lst, defi) are hidden; backup rule hides tokens with stock-style Token-2022 features (scaled UI amount, pausable).

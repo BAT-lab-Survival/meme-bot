@@ -511,4 +511,29 @@ function inspect() {
   }));
 }
 
-module.exports = { start, track, judge, nonMemeReason, getSettings, inspect };
+// ---------------- helpers for the paper-trading engine ----------------
+// A Jupiter price quote (just a question: "how much would I get?"). Nothing is signed or sent.
+// amount is in the smallest unit of inputMint (lamports for SOL), as a string.
+async function jupiterQuote(inputMint, outputMint, amount) {
+  try {
+    const r = await fetchJson(`${JUP_QUOTE_URL}?inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&slippageBps=1000`, {}, jupLimit);
+    if (noRoute(r.status, r.text)) return { noRoute: true };
+    if (r.status !== 200 || !r.body || !r.body.outAmount) return { err: `Jupiter answered ${r.status}` };
+    return { outAmount: r.body.outAmount };
+  } catch (e) {
+    return { err: `Jupiter: ${failText(e)}` };
+  }
+}
+
+async function getSolUsd() {
+  await refreshSolPrice();
+  return solUsd;
+}
+
+// The token's last buy-then-sell-back test loss (%), used to estimate trading costs.
+function roundTripLossPct(mint) {
+  const f = facts.get(mint);
+  return f && f.quote.data && f.quote.data.routeFound ? f.quote.data.roundTripLossPct : null;
+}
+
+module.exports = { start, track, judge, nonMemeReason, getSettings, inspect, jupiterQuote, getSolUsd, roundTripLossPct, SOL_MINT };

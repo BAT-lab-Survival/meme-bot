@@ -2,7 +2,7 @@
   "name": "meme-bot",
   "version": "0.1.0",
   "private": true,
-  "description": "Solana meme coin paper-trading bot (Stage 1: live data dashboard)",
+  "description": "Solana meme coin paper-trading bot (Stage 3: live dashboard, scam checks, paper trading)",
   "scripts": {
     "start": "node server.js"
   }

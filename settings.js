@@ -71,4 +71,64 @@ module.exports = {
     holdersMinutes: 3,
     tradeTestMinutes: 2,
   },
+
+  // ===================================================================
+  //  PAPER TRADING (Stage 3) — pretend trades only. No wallet, no real money.
+  //  Changes here apply within ~10 seconds, no restart needed.
+  //  The safety rules from CLAUDE.md are also enforced inside the code:
+  //  settings can make them STRICTER, never looser (trade size max 3%,
+  //  daily loss stop max 10%, total loss shutdown max 25%, stop-loss always on).
+  // ===================================================================
+  paper: {
+    // Each version starts with this much pretend money, in US dollars.
+    startingWalletUsd: 100,
+
+    // ---------- When to BUY (all must be true, plus all 4 scam checks PASS) ----------
+    entry: {
+      minChange5mPercent: 3,      // price up MORE than this % in the last 5 minutes
+      minChange1hPercent: 10,     // price up at least this % in the last hour...
+      maxChange1hPercent: 100,    // ...but not more than this (a wild spike is too late)
+      minBuySellRatio: 1.2,       // buys ÷ sells in the last hour
+      minVolume1hUsd: 50000,      // dollars traded in the last hour
+      minLiquidityUsd: 50000,     // dollars in the trading pool
+      rebuyCooldownMinutes: 60,   // after selling a token, wait this long before buying it again
+    },
+
+    // ---------- How BIG each trade is (% of that version's whole wallet) ----------
+    // "Volume rising" = the last 5 minutes traded faster than the hour's average pace.
+    // The pace number: 1.0 = same speed as the hourly average, 2.0 = twice as fast.
+    sizing: {
+      normalPercent: 1,
+      strongPercent: 2,           // used if buys/sells >= strongBuySellRatio AND pace >= strongVolumePace
+      strongBuySellRatio: 1.5,
+      strongVolumePace: 1.0,
+      veryStrongPercent: 3,       // used if buys/sells >= veryStrongBuySellRatio AND pace >= veryStrongVolumePace
+      veryStrongBuySellRatio: 2.0,
+      veryStrongVolumePace: 2.0,
+    },
+
+    // ---------- Safety rules (shared by all versions) ----------
+    stopLossPercent: 20,          // sell if a trade is down this much
+    maxOpenTrades: 3,             // per version
+    dailyLossStopPercent: 10,     // no new buys for the rest of the day after losing this much today
+    totalLossShutdownPercent: 25, // sell everything and switch off after losing this much in total
+
+    // ---------- Estimated costs (added to every pretend buy and sell) ----------
+    // Exchange fees and price movement caused by our own trade are already included,
+    // because prices come from real Jupiter quotes for our exact trade size.
+    costs: {
+      networkFeeUsd: 0.01,        // Solana transaction + priority fee, per buy or sell
+      extraSlippagePercent: 1,    // real trades usually fill a bit worse than the quote
+    },
+
+    // How often open trades are re-priced, in seconds.
+    priceCheckSeconds: 10,
+
+    // ---------- The 3 versions: only the SELLING method differs ----------
+    versions: {
+      A: { name: 'A: Sell all at +30%', takeProfitPercent: 30 },
+      B: { name: 'B: Half at +20%, rest at +50%', firstTargetPercent: 20, firstSellFraction: 0.5, secondTargetPercent: 50 },
+      C: { name: 'C: Follow the price up, sell after a 15% drop from the top', trailingDropPercent: 15 },
+    },
+  },
 };
