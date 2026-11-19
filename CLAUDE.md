@@ -44,4 +44,5 @@ These rules apply to every session and every stage. They can only be changed by 
   - Creator powers + Token-2022 sell blocks/tax: Solana public RPC `getMultipleAccounts` (jsonParsed).
   - Holder spread: RugCheck `/v1/tokens/{mint}/report` (pools and burn addresses excluded). The public Solana RPC blocks `getTokenLargestAccounts` (429), and other free RPCs need sign-up — don't use them.
   - Sellable + market depth: Jupiter `lite-api.jup.ag` quotes, buy $X then sell back (round-trip). Don't compare against GeckoTerminal prices — they can be several % off.
+  - Locked liquidity (part of market depth): sum of RugCheck `markets[].lp.lpLockedUSD` (burned LP, lockers, launch curves) must be ≥ `minLockedLiquidityUsd`. Uses locked dollars, not locked %, so unlocked side pools added by others don't fail good tokens.
   - Missing data = treated as FAIL (unsafe), never as PASS.

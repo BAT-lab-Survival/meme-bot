@@ -192,7 +192,22 @@ function parseRugcheck(r) {
   const wallets = Object.entries(byOwner)
     .map(([owner, pct]) => ({ owner, pct, isCreator: owner === r.creator || (labels[owner] && labels[owner].type === 'CREATOR') }))
     .sort((a, b) => b.pct - a.pct);
+  // Pool locks: for each trading pool, how much of its money the creator can't pull out
+  // (pool shares burned, held by a locker, or a launch curve nobody can withdraw from).
+  const markets = (r.markets || [])
+    .map((m) => {
+      const lp = m.lp || {};
+      return {
+        pubkey: m.pubkey,
+        usd: (lp.baseUSD || 0) + (lp.quoteUSD || 0),
+        lockedPct: Math.min(100, Math.max(0, lp.lpLockedPct || 0)),
+        lockedUsd: lp.lpLockedUSD || 0,
+      };
+    })
+    .sort((a, b) => b.usd - a.usd)
+    .slice(0, 50);
   return {
+    markets,
     hasList: (r.topHolders || []).length > 0,
     wallets: wallets.slice(0, 10),
     top1Pct: wallets[0] ? wallets[0].pct : 0,
@@ -358,6 +373,19 @@ function checkHolders(f, s) {
   return PASS(`Well spread: the biggest wallet owns ${p1(h.top1Pct)}${who}, and the top 10 own ${p1(h.top10Pct)}.` + extra);
 }
 
+// How many dollars sit in pools the creator can't pull out.
+function lockedLiquidity(f) {
+  const h = f.holders.data;
+  if (!h || !h.markets || !h.markets.length) return null;
+  let locked = 0;
+  for (const m of h.markets) {
+    // For the pool we're watching, also use GeckoTerminal's size (RugCheck's can lag for launch curves).
+    const fromGecko = m.pubkey === f.row.pool ? ((f.row.liquidityUsd || 0) * m.lockedPct) / 100 : 0;
+    locked += Math.max(m.lockedUsd, fromGecko);
+  }
+  return locked;
+}
+
 function checkDepth(f, s) {
   const lim = s.depth;
   const liquidity = liquidityOf(f);
@@ -365,13 +393,22 @@ function checkDepth(f, s) {
   if (liquidity < lim.minLiquidityUsd) {
     return FAIL(`Only ${money(liquidity)} in its trading pools (you need at least ${money(lim.minLiquidityUsd)}). Too thin to get out safely.`);
   }
+  // Locked liquidity: could the creator pull the pool's money out (a "rug pull")?
+  if (!f.holders.data) return noData(f.holders, 'pool lock info from RugCheck');
+  const locked = lockedLiquidity(f);
+  if (locked == null) return FAIL('Couldn\'t find any pool lock info, so we can\'t confirm the creator is unable to pull the money out.');
+  const lockedShare = p1(Math.min(100, (locked / liquidity) * 100));
+  const lockText = `${money(locked)} of the ${money(liquidity)} in its pools is locked (${lockedShare}), so the creator can't pull it out`;
+  if (locked < lim.minLockedLiquidityUsd) {
+    return FAIL(`Only ${money(locked)} of the ${money(liquidity)} in its pools is locked (${lockedShare}). The rest could be pulled out by whoever added it, leaving you unable to sell (a "rug pull"). You need at least ${money(lim.minLockedLiquidityUsd)} locked.`);
+  }
   if (!q || q.tradeUsd !== lim.testTradeUsd) return f.quote.err && !q ? noData(f.quote, 'a test buy-and-sell quote') : CHECKING('Getting a test buy-and-sell quote…');
   if (!q.routeFound) return FAIL('No way to sell it right now, so you couldn\'t get out.');
   const test = `Buying ${money(lim.testTradeUsd)} and selling straight back would return about $${q.gotBackUsd.toFixed(2)} (a ${p1(q.roundTripLossPct)} loss to fees and price movement)`;
   if (q.roundTripLossPct > lim.maxRoundTripLossPercent) {
-    return FAIL(`${test}. Your limit is ${lim.maxRoundTripLossPercent}%. ${money(liquidity)} in pools.`);
+    return FAIL(`${test}. Your limit is ${lim.maxRoundTripLossPercent}%. ${lockText}.`);
   }
-  return PASS(`${money(liquidity)} in its pools. ${test}.`);
+  return PASS(`${lockText}. ${test}.`);
 }
 
 function judge(row) {

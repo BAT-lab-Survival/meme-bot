@@ -35,6 +35,12 @@ module.exports = {
     // Minimum money in the token's trading pools, in US dollars.
     minLiquidityUsd: 10000,
 
+    // Minimum money that is LOCKED in pools, in US dollars. Locked
+    // means the creator can't pull it out (a "rug pull"). Even if every
+    // unlocked pool were emptied, this much would still be there to
+    // sell into.
+    minLockedLiquidityUsd: 10000,
+
     // Size of the pretend trade we test with, in US dollars.
     // We ask: "if I bought this much and sold it straight back,
     // how much would I get?" (Later this should match the bot's
