@@ -46,6 +46,7 @@ function simplify(json) {
       volume24h: num(a.volume_usd?.h24),
       liquidityUsd: num(a.reserve_in_usd),
       fdvUsd: num(a.fdv_usd),
+      marketCapUsd: num(a.market_cap_usd), // often empty; then fully-diluted value is used instead
       buys1h: a.transactions?.h1?.buys ?? 0,
       sells1h: a.transactions?.h1?.sells ?? 0,
       createdAt: a.pool_created_at,

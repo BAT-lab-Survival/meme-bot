@@ -32,7 +32,7 @@ const MAX_TOTAL_LOSS_PERCENT = 25;
 
 let state = null;
 const prices = {}; // token -> { usdPerRaw, at, noRoute, err }
-const engine = { lastTickAt: null, lastError: null, lastErrorAt: null, solUsd: null, solUsdAt: null, paused: false, warnings: [], watched: 0, passingChecks: 0, signals: [] };
+const engine = { lastTickAt: null, lastError: null, lastErrorAt: null, solUsd: null, solUsdAt: null, paused: false, warnings: [], watched: 0, passingChecks: 0, signalGroups: [] };
 const solFresh = () => { const at = checks.solPriceAt(); return !!at && Date.now() - at < SOL_PRICE_MAX_AGE_MS; };
 
 // ---------------- small helpers ----------------
@@ -53,6 +53,14 @@ function paperSettings() {
     totalLossShutdownPercent: Math.min(num(p.totalLossShutdownPercent, MAX_TOTAL_LOSS_PERCENT), MAX_TOTAL_LOSS_PERCENT),
     priceCheckSeconds: Math.max(5, num(p.priceCheckSeconds, 10)),
   };
+}
+
+// Buy rule for a version: its own "entry" if it has one (D), otherwise the shared one (A, B, C).
+const entryFor = (s, key) => (s.versions[key] && s.versions[key].entry) || s.entry;
+// Stop-loss for a version: its own if set (D), otherwise the shared one. Always on, max 100%.
+function stopLossFor(s, plan) {
+  const n = Number(plan.stopLossPercent);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 100) : s.stopLossPercent;
 }
 
 // A short fingerprint of the trading rules. Every trade records it, so later we can
@@ -223,6 +231,7 @@ async function paperSell(v, key, pos, fraction, reason, s, solUsd) {
 // ---------------- selling rules ----------------
 async function checkExits(v, key, s, solUsd) {
   const plan = s.versions[key] || {};
+  const stopLoss = stopLossFor(s, plan);
   for (const pos of [...v.positions]) {
     const val = valueOf(pos, s);
     if (val.pending || (!val.fresh && !val.noBuyer)) continue; // wait for a fresh price
@@ -231,8 +240,8 @@ async function checkExits(v, key, s, solUsd) {
     const perRaw = val.usd / Number(pos.rawAmount);
     if (pos.peakValuePerRaw == null || perRaw > pos.peakValuePerRaw) pos.peakValuePerRaw = perRaw;
 
-    if (pct <= -s.stopLossPercent) {
-      await paperSell(v, key, pos, 1, `Stop-loss: the trade was at ${pctText(pct)} (limit −${s.stopLossPercent}%).`, s, solUsd);
+    if (pct <= -stopLoss) {
+      await paperSell(v, key, pos, 1, `Stop-loss: the trade was at ${pctText(pct)} (limit −${stopLoss}%).`, s, solUsd);
       continue;
     }
     if (plan.takeProfitPercent != null && pct >= plan.takeProfitPercent) {
@@ -251,12 +260,26 @@ async function checkExits(v, key, s, solUsd) {
         continue;
       }
     }
-    // Trailing sell: only switched on once the trade has been up at least trailingStartPercent.
-    // Until then, only the normal stop-loss (above) protects the trade, same as A and B.
-    if (plan.trailingDropPercent != null && pos.peakValuePerRaw > 0) {
+    // Staged targets (version D): sell a set share of the ORIGINAL position at each target, one at a time.
+    const targets = Array.isArray(plan.targets) ? plan.targets : [];
+    const done = pos.targetsDone || 0;
+    if (done < targets.length && pct >= targets[done].atPercent) {
+      const t = targets[done];
+      const fraction = Math.min(1, (Number(pos.rawBought) * (t.sellPercentOfOriginal / 100)) / Number(pos.rawAmount));
+      const ok = await paperSell(v, key, pos, fraction,
+        `Target ${done + 1}: the trade reached ${pctText(pct)} (target +${t.atPercent}%), selling ${t.sellPercentOfOriginal}% of the original amount.`, s, solUsd);
+      if (ok) pos.targetsDone = done + 1;
+      continue;
+    }
+    // Trailing sell: only switched on once the trade has been up at least trailingStartPercent
+    // (C), or once all staged targets are done (D). Until then, only the stop-loss protects it.
+    const trailingReady = !plan.trailingAfterTargets || done >= targets.length;
+    if (plan.trailingDropPercent != null && pos.peakValuePerRaw > 0 && trailingReady) {
       const peakPct = ((pos.peakValuePerRaw * Number(pos.rawAmount) - cost) / cost) * 100;
       const drop = (1 - perRaw / pos.peakValuePerRaw) * 100;
-      if (peakPct >= (plan.trailingStartPercent || 0) && drop >= plan.trailingDropPercent) {
+      if (plan.trailingAfterTargets && drop >= plan.trailingDropPercent) {
+        await paperSell(v, key, pos, 1, `Trailing stop: the rest dropped ${drop.toFixed(1)}% from its best point (best was ${pctText(peakPct)}, now ${pctText(pct)}; limit ${plan.trailingDropPercent}% drop, active after all targets were reached).`, s, solUsd);
+      } else if (!plan.trailingAfterTargets && peakPct >= (plan.trailingStartPercent || 0) && drop >= plan.trailingDropPercent) {
         await paperSell(v, key, pos, 1, `Trailing stop: dropped ${drop.toFixed(1)}% from its best point (best was ${pctText(peakPct)}, now ${pctText(pct)}; limit ${plan.trailingDropPercent}% drop, active since it passed +${plan.trailingStartPercent || 0}%).`, s, solUsd);
       }
     }
@@ -295,33 +318,50 @@ async function checkRisk(v, key, s, solUsd) {
 }
 
 // ---------------- buy signals ----------------
-function findSignals(rows, s) {
-  const e = s.entry;
+// Rows that pass all 4 scam checks (and are meme coins). Shared by every version.
+function safeRows(rows) {
+  const out = rows.filter((row) => row.token && !checks.nonMemeReason(row) && checks.judge(row).overall === 'PASS');
+  engine.passingChecks = out.length;
+  return out;
+}
+
+// Market cap: GeckoTerminal's market cap, or its fully-diluted value when that's missing
+// (for pump.fun coins the two are nearly the same: almost all tokens are in circulation).
+const marketCapOf = (row) => (row.marketCapUsd != null ? row.marketCapUsd : row.fdvUsd);
+
+// Buy signals for one set of buy rules (e). Limits left out (null) are not checked.
+function findSignals(rows, e) {
   const best = new Map();
-  let passing = 0;
   for (const row of rows) {
-    if (!row.token || checks.nonMemeReason(row)) continue;
-    const safety = checks.judge(row);
-    if (safety.overall !== 'PASS') continue;
-    passing++;
     const ratio = row.buys1h / Math.max(1, row.sells1h);
     const pace = row.volume1h > 0 ? (row.volume5m * 12) / row.volume1h : 0;
     const ok = row.change5m > e.minChange5mPercent
-      && row.change1h >= e.minChange1hPercent && row.change1h <= e.maxChange1hPercent
+      && row.change1h != null
+      && (e.minChange1hPercent == null || row.change1h >= e.minChange1hPercent)
+      && (e.maxChange1hPercent == null || row.change1h <= e.maxChange1hPercent)
       && ratio >= e.minBuySellRatio
       && row.volume1h >= e.minVolume1hUsd
-      && row.liquidityUsd >= e.minLiquidityUsd;
+      && (e.minLiquidityUsd == null || row.liquidityUsd >= e.minLiquidityUsd);
     if (!ok) continue;
+    const mcap = marketCapOf(row);
+    if (e.minMarketCapUsd != null && !(mcap >= e.minMarketCapUsd)) continue;
+    if (e.maxMarketCapUsd != null && !(mcap <= e.maxMarketCapUsd)) continue;
+    let extra = '';
+    if (e.requireGraduatedFromPumpFun) {
+      const g = checks.pumpFunGraduation(row);
+      if (!g.graduated) continue;
+      extra = `Graduated from the pump.fun launch curve${g.graduatedAt ? ' on ' + g.graduatedAt.slice(0, 10) : ''}, now trading in a full ${g.dex} pool. `;
+    }
+    if (e.minMarketCapUsd != null || e.maxMarketCapUsd != null) extra += `Market cap about ${Math.round(mcap).toLocaleString('en-US')}. `;
     const prev = best.get(row.token);
     if (prev && prev.row.liquidityUsd >= row.liquidityUsd) continue;
     best.set(row.token, {
       row, ratio, pace,
-      reason: `Passed all 4 scam checks. Price ${pctText(row.change5m)} in 5 min and ${pctText(row.change1h)} in 1 hour. `
-        + `Buys beat sells ${ratio.toFixed(2)} to 1. $${Math.round(row.volume1h).toLocaleString('en-US')} traded in the last hour, `
-        + `$${Math.round(row.liquidityUsd).toLocaleString('en-US')} in the pool.`,
+      reason: `Passed all 4 scam checks. ${extra}Price ${pctText(row.change5m)} in 5 min and ${pctText(row.change1h)} in 1 hour. `
+        + `Buys beat sells ${ratio.toFixed(2)} to 1. ${Math.round(row.volume1h).toLocaleString('en-US')} traded in the last hour, `
+        + `${Math.round(row.liquidityUsd).toLocaleString('en-US')} in the pool.`,
     });
   }
-  engine.passingChecks = passing;
   return [...best.values()].sort((a, b) => b.row.volume1h - a.row.volume1h);
 }
 
@@ -343,7 +383,7 @@ function sizeFor(sig, s) {
 
 async function tryBuys(v, key, signals, s, solUsd) {
   if (state.emergencyStop || v.status !== 'running' || v.dailyStopped) return;
-  const cooldownMs = (s.entry.rebuyCooldownMinutes || 0) * 60_000;
+  const cooldownMs = (entryFor(s, key).rebuyCooldownMinutes || 0) * 60_000;
   for (const sig of signals) {
     if (v.positions.length >= s.maxOpenTrades) return;
     if (state.emergencyStop) return; // the owner may press the button while we wait for a quote
@@ -386,17 +426,29 @@ async function tick() {
   setPaused(!solOk, warnings[0]);
   engine.warnings = warnings;
 
-  // 2) Look for new buy signals (same signals for every version).
+  // 2) Look for new buy signals. A, B and C share one buy rule; D has its own.
   const lists = await Promise.allSettled([feed.getPools('new'), feed.getPools('trending')]);
   const rows = lists.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value.rows);
   if (!rows.length) throw new Error('could not load the token list from GeckoTerminal');
   checks.track(rows); // keeps the scam checks running even when the website is closed
   engine.watched = new Set(rows.map((r) => r.token)).size;
-  const signals = findSignals(rows, s);
-  engine.signals = signals.map((g) => ({ symbol: g.row.symbol, token: g.row.token, pool: g.row.pool, reason: g.reason, size: sizeFor(g, s).pct }));
+  const safe = safeRows(rows);
+  const byRule = new Map(); // one signal list per distinct buy rule
+  const groups = [];
+  for (const key of Object.keys(s.versions)) {
+    const e = entryFor(s, key);
+    if (!byRule.has(e)) {
+      const list = findSignals(safe, e);
+      byRule.set(e, list);
+      groups.push({ versions: [], signals: list.map((g) => ({ symbol: g.row.symbol, token: g.row.token, pool: g.row.pool, reason: g.reason, size: sizeFor(g, s).pct })) });
+      byRule.get(e).group = groups[groups.length - 1];
+    }
+    byRule.get(e).group.versions.push(key);
+  }
+  engine.signalGroups = groups;
   if (!solFresh()) return; // the SOL price may have gone stale while we were busy
   for (const [key, v] of Object.entries(state.versions)) {
-    if (s.versions[key]) await tryBuys(v, key, signals, s, solUsd);
+    if (s.versions[key]) await tryBuys(v, key, byRule.get(entryFor(s, key)), s, solUsd);
   }
 }
 
@@ -469,6 +521,7 @@ function summary() {
         costLeftUsd: cost, valueUsd: val.usd, pct: ((val.usd - cost) / cost) * 100, pending: !!val.pending, noBuyer: !!val.noBuyer,
         stale: !val.pending && !val.noBuyer && !val.fresh, priceAt: val.priceAt ? net.stamp(val.priceAt) : null,
         receivedUsd: pos.receivedUsd, firstTargetDone: pos.firstTargetDone, buyReason: pos.buyReason,
+        soldPct: (1 - Number(pos.rawAmount) / Number(pos.rawBought)) * 100,
         peakPct: pos.peakValuePerRaw != null ? ((pos.peakValuePerRaw * Number(pos.rawAmount) - cost) / cost) * 100 : null,
       };
     });
@@ -489,7 +542,8 @@ function summary() {
   });
   return {
     emergencyStop: state.emergencyStop, engine, versions,
-    rules: { stopLossPercent: s.stopLossPercent, maxOpenTrades: s.maxOpenTrades, dailyLossStopPercent: s.dailyLossStopPercent, totalLossShutdownPercent: s.totalLossShutdownPercent, entry: s.entry },
+    rules: { stopLossPercent: s.stopLossPercent, maxOpenTrades: s.maxOpenTrades, dailyLossStopPercent: s.dailyLossStopPercent, totalLossShutdownPercent: s.totalLossShutdownPercent, entry: s.entry,
+      own: Object.fromEntries(Object.entries(s.versions).filter(([, p]) => p.entry).map(([k, p]) => [k, { entry: p.entry, stopLossPercent: stopLossFor(s, p), targets: p.targets || [], trailingDropPercent: p.trailingDropPercent }])) },
   };
 }
 

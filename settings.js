@@ -131,6 +131,31 @@ module.exports = {
       // C: the trailing sell only switches on after the trade has been up trailingStartPercent.
       // Before that, it uses the normal stop-loss like A and B.
       C: { name: 'C: Once up 10%, follow the price up and sell after a 15% drop from the top', trailingStartPercent: 10, trailingDropPercent: 15 },
+
+      // D: its OWN buy rule (A, B and C share the "entry" rule above) and its own selling plan.
+      // Same pretend wallet size, trade sizes and safety rules as the others.
+      D: {
+        name: 'D: Graduated pump.fun coins: sell 25% at +30%, 25% at +60%, trail the rest',
+        entry: {
+          requireGraduatedFromPumpFun: true, // left the pump.fun launch curve for a full pool (e.g. pumpswap)
+          minMarketCapUsd: 100000,           // market cap at least this...
+          maxMarketCapUsd: 2000000,          // ...and at most this
+          minChange5mPercent: 3,             // price up MORE than this % in the last 5 minutes
+          minChange1hPercent: null,          // no minimum for the last hour
+          maxChange1hPercent: 25,            // but up no more than this % in the last hour (don't buy after the move)
+          minBuySellRatio: 1.2,              // buys ÷ sells in the last hour
+          minVolume1hUsd: 20000,             // dollars traded in the last hour
+          minLiquidityUsd: null,             // no extra pool-size rule (the scam checks still need enough money in the pool)
+          rebuyCooldownMinutes: 60,          // after selling a token, wait this long before buying it again
+        },
+        stopLossPercent: 20,                 // sell everything if the trade is down this much
+        targets: [                           // sell a share of the ORIGINAL amount at each profit target
+          { atPercent: 30, sellPercentOfOriginal: 25 },
+          { atPercent: 60, sellPercentOfOriginal: 25 },
+        ],
+        trailingAfterTargets: true,          // after both targets, let the rest run with no profit cap...
+        trailingDropPercent: 25,             // ...and sell it after a 25% drop from its highest point
+      },
     },
   },
 };

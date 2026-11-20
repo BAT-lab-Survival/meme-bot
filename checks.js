@@ -31,6 +31,9 @@ const RETRY_AFTER_ERROR_MS = 60_000;
 const ACTIVE_MS = 2 * 60_000; // only work on tokens shown on the page in the last 2 minutes
 const FORGET_AFTER_MS = 30 * 60_000;
 const LABELS_MAX_AGE_MS = 6 * 60 * 60_000;
+// pump.fun tokens that haven't graduated yet are re-asked more often, so version D
+// notices a graduation within minutes instead of hours.
+const LABELS_NOT_GRADUATED_MAX_AGE_MS = 5 * 60_000;
 const MINTS_PER_RPC_CALL = 30;
 const MINTS_PER_LABEL_CALL = 50;
 // Launch curves: the money in them is held by a program nobody can withdraw from,
@@ -134,9 +137,11 @@ function pickNext(partName, maxAgeMs) {
 }
 
 // Pick a batch of tokens whose `partName` is due, never-checked first.
+// maxAgeMs may be a number, or a function (facts) -> number.
 function dueBatch(partName, maxAgeMs, size) {
+  const ageFor = typeof maxAgeMs === 'function' ? maxAgeMs : () => maxAgeMs;
   return [...facts.entries()]
-    .filter(([, f]) => isActive(f) && isStale(f[partName], maxAgeMs))
+    .filter(([, f]) => isActive(f) && isStale(f[partName], ageFor(f)))
     .sort((a, b) => (a[1][partName].at ?? 0) - (b[1][partName].at ?? 0))
     .slice(0, size)
     .map(([m]) => m);
@@ -311,7 +316,10 @@ async function quoteLoop() {
 // Token labels from Jupiter (e.g. "meme", "stocks", "stablecoin"), used to hide non-meme tokens.
 async function labelsLoop() {
   for (;;) {
-    const due = dueBatch('labels', LABELS_MAX_AGE_MS, MINTS_PER_LABEL_CALL);
+    const due = dueBatch('labels', (f) => {
+      const d = f.labels.data;
+      return d && d.launchpad === 'pump.fun' && !d.graduatedPool ? LABELS_NOT_GRADUATED_MAX_AGE_MS : LABELS_MAX_AGE_MS;
+    }, MINTS_PER_LABEL_CALL);
     if (!due.length) { await sleep(2000); continue; }
     let err = null;
     try {
@@ -323,7 +331,12 @@ async function labelsLoop() {
         for (const m of due) {
           const f = facts.get(m);
           const t = byMint[m];
-          if (f) f.labels = { data: { known: !!t, tags: (t && t.tags) || [], launchpad: (t && t.launchpad) || null }, at, err: null };
+          if (f) {
+            f.labels = { data: {
+              known: !!t, tags: (t && t.tags) || [], launchpad: (t && t.launchpad) || null,
+              graduatedPool: (t && t.graduatedPool) || null, graduatedAt: (t && t.graduatedAt) || null,
+            }, at, err: null };
+          }
         }
       } else {
         err = `Jupiter answered ${status}`;
@@ -495,6 +508,19 @@ function judge(row) {
   return { overall, checks, ...extra };
 }
 
+// Has this token graduated from the pump.fun launch curve to a full pool?
+// Needs Jupiter to say it was launched on pump.fun AND has graduated, and this page row
+// must be a full pool (not the launch curve itself). Missing info = not graduated (no buy).
+function pumpFunGraduation(row) {
+  const f = facts.get(row.token);
+  const d = f && f.labels.data;
+  if (!d) return { graduated: false, why: 'no launch info from Jupiter yet' };
+  if (d.launchpad !== 'pump.fun') return { graduated: false, why: 'not launched on pump.fun' };
+  if (!d.graduatedPool) return { graduated: false, why: 'still on the pump.fun launch curve' };
+  if (LAUNCH_CURVE_DEXES.has(row.dex)) return { graduated: false, why: 'this row is the launch curve, not the full pool' };
+  return { graduated: true, graduatedAt: d.graduatedAt, dex: row.dex };
+}
+
 // Read-only snapshot of the background work, for troubleshooting.
 function inspect() {
   const now = Date.now();
@@ -532,4 +558,4 @@ function roundTripLossPct(mint) {
   return f && f.quote.data && f.quote.data.routeFound ? f.quote.data.roundTripLossPct : null;
 }
 
-module.exports = { start, track, judge, nonMemeReason, getSettings, inspect, jupiterQuote, getSolPrice, solPriceAt, roundTripLossPct, SOL_MINT };
+module.exports = { start, track, judge, nonMemeReason, getSettings, inspect, jupiterQuote, getSolPrice, solPriceAt, roundTripLossPct, pumpFunGraduation, SOL_MINT };
