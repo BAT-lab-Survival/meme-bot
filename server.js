@@ -8,6 +8,7 @@ const path = require('path');
 const checks = require('./checks');
 const feed = require('./feed');
 const paper = require('./paper');
+const net = require('./net');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '127.0.0.1';
@@ -46,8 +47,14 @@ const server = http.createServer(async (req, res) => {
       }
       sendJson(res, 200, { ...data, rows, hidden, settings: checks.getSettings() });
     } catch (err) {
-      sendJson(res, 502, { error: err.message });
+      sendJson(res, 502, { error: err.message, at: net.stamp() });
     }
+    return;
+  }
+
+  // Data health: is each data source working right now?
+  if (url.pathname === '/api/health') {
+    sendJson(res, 200, { now: net.stamp(), sources: net.report() });
     return;
   }
 

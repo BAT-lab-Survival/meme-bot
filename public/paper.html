@@ -42,6 +42,13 @@
   ul.signals { margin:6px 0 0; padding-left:18px; }
   ul.signals li { margin-bottom:4px; }
   @media (max-width: 600px) { body { padding:12px; } td.reason { min-width:220px; } }
+  .health { font-size:12px; color:var(--muted); margin:-6px 0 14px; display:flex; flex-wrap:wrap; gap:4px 14px; align-items:center; }
+  .health > span { cursor:help; }
+  .h-dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; background:var(--muted); }
+  .h-OK .h-dot { background:var(--up); }
+  .h-TROUBLE { color:#fbbf24; } .h-TROUBLE .h-dot { background:#fbbf24; }
+  .h-DOWN { color:var(--down); font-weight:600; } .h-DOWN .h-dot { background:var(--down); }
+  .banner.warn { background:#fbbf2422; border:1px solid var(--warn); color:var(--warn); }
 </style>
 </head>
 <body>
@@ -52,6 +59,8 @@
   </div>
   <button id="stopBtn" title="Halts all new buying in every version. Open trades keep their stop-loss and selling rules.">EMERGENCY STOP</button>
 </header>
+
+<div id="health" class="health">Data health: loading…</div>
 
 <div id="banner"></div>
 
@@ -102,7 +111,7 @@ function openTable(v) {
       <td class="sub">${time(p.boughtAt)}</td>
       <td class="num">${usd(p.costLeftUsd)}${p.receivedUsd ? `<div class="sub">already got ${usd(p.receivedUsd)}</div>` : ''}</td>
       <td class="num">${p.noBuyer ? '<span class="down">no buyer!</span>' : usd(p.valueUsd)}</td>
-      <td class="num">${p.pending ? '<span class="sub">pricing…</span>' : pct(p.pct)}</td>
+      <td class="num">${p.pending ? '<span class="sub">pricing…</span>' : p.stale ? `<span style="color:var(--warn)" title="No fresh price since ${esc(p.priceAt)}. It will not be sold at a guessed price.">${pct(p.pct)}<div class="sub">old price (${esc(p.priceAt)})</div></span>` : pct(p.pct)}</td>
       <td class="num">${pct(p.peakPct)}</td>
       <td class="reason sub">${esc(p.buyReason)}</td>
     </tr>`).join('')}
@@ -152,7 +161,9 @@ async function load() {
     emergency = d.emergencyStop;
     $('stopBtn').textContent = emergency ? 'Emergency stop is ON — click to turn off' : 'EMERGENCY STOP';
     $('stopBtn').classList.toggle('off', emergency);
-    $('banner').innerHTML = emergency ? '<div class="banner stop">EMERGENCY STOP IS ON: no version will buy anything. Open trades still have their stop-loss and selling rules.</div>' : '';
+    const g0 = d.engine;
+    $('banner').innerHTML = (emergency ? '<div class="banner stop">EMERGENCY STOP IS ON: no version will buy anything. Open trades still have their stop-loss and selling rules.</div>' : '')
+      + (g0.warnings || []).map((w) => `<div class="banner warn">⚠ ${esc(w)}</div>`).join('');
     const r = d.rules, e = r.entry;
     $('rulesText').innerHTML = `Three versions watch the same tokens, each with its own pretend ${usd(d.versions[0] ? d.versions[0].startUsd : 100)} wallet. A version <b>buys</b> when a token passes all 4 scam checks, is up more than ${e.minChange5mPercent}% in 5 minutes and ${e.minChange1hPercent}–${e.maxChange1hPercent}% in 1 hour, has at least ${e.minBuySellRatio} buys per sell, and has $${e.minVolume1hUsd.toLocaleString()}+ traded in the last hour and $${e.minLiquidityUsd.toLocaleString()}+ in its pool.
       Every trade has a <b>${r.stopLossPercent}% stop-loss</b>; at most <b>${r.maxOpenTrades}</b> open trades per version.
@@ -166,16 +177,37 @@ async function load() {
     document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {
       if (confirm(`Restart version ${b.dataset.restart}? It will start buying again with its current wallet, and shut down again if it loses ${r.totalLossShutdownPercent}% from here.`)) post('/api/paper/restart', { version: b.dataset.restart });
     });
-    const solText = g.solUsd ? ` · SOL $${g.solUsd.toFixed(2)}` : '';
+    const solText = g.solUsd ? ` · SOL ${g.solUsd.toFixed(2)} (price from ${g.solUsdAt})` : '';
     $('status').className = g.lastError ? 'down' : 'sub';
     $('status').textContent = g.lastError
-      ? `Problem: ${g.lastError} (retrying)`
+      ? `Problem at ${g.lastErrorAt}: ${g.lastError} (retrying)`
       : `Engine last ran ${g.lastTickAt ? new Date(g.lastTickAt).toLocaleTimeString() : '…'}${solText}`;
   } catch (err) {
     $('status').className = 'down';
-    $('status').textContent = 'Could not reach the bot (' + err.message + '). Is its window still open?';
+    $('status').textContent = `Problem at ${nowStamp()}: could not reach the bot (${err.message}). Is its window still open?`;
   }
 }
+
+
+// ---- Data health line (same on both pages) ----
+const nowStamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
+async function loadHealth() {
+  try {
+    const d = await (await fetch('/api/health')).json();
+    const words = { OK: 'working', TROUBLE: 'having trouble, retrying', DOWN: 'NOT WORKING', WAITING: 'not used yet' };
+    $('health').innerHTML = '<b>Data health:</b> ' + d.sources.map((s) => {
+      const tip = s.state === 'OK' ? `Last worked ${s.lastOk}`
+        : s.error ? `Last failed ${s.lastFail}: ${s.error}.${s.lastOk ? ' Last worked ' + s.lastOk + '.' : ' Has not worked since the bot started.'}`
+        : 'Not asked anything yet.';
+      const extra = s.state === 'TROUBLE' || s.state === 'DOWN' ? ` (last failed ${s.lastFail}: ${s.error})` : '';
+      return `<span class="h-${s.state}" title="${esc(tip)}"><span class="h-dot"></span>${esc(s.name)}: ${words[s.state]}${esc(extra)}</span>`;
+    }).join('');
+  } catch (e) {
+    $('health').innerHTML = `<b>Data health:</b> <span class="h-DOWN"><span class="h-dot"></span>can't reach the bot at ${nowStamp()}. Is its window still open?</span>`;
+  }
+}
+loadHealth();
+setInterval(loadHealth, 5000);
 
 load();
 setInterval(load, 5000);

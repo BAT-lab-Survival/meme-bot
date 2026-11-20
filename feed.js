@@ -9,15 +9,15 @@ const cache = {}; // view -> { time, data }
 const pageCache = {}; // "view:page" -> { time, json }
 const inFlight = {}; // view -> promise (so two callers at once share one fetch)
 
-async function getJson(url, retry = true) {
-  const res = await fetch(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(25_000) });
-  if (res.status === 429 && retry) {
-    // "Too many requests" — wait a few seconds and try once more.
-    await new Promise((r) => setTimeout(r, 4000));
-    return getJson(url, false);
-  }
-  if (!res.ok) throw new Error(`GeckoTerminal answered ${res.status}`);
-  return res.json();
+const net = require('./net');
+
+// Retries (with waits) on connection drops, "too busy" (429) and server errors are
+// handled by net.js. Only 2 retries here: if GeckoTerminal is busy, the last good
+// copy of the page is used instead (see fetchPools).
+async function getJson(url) {
+  const r = await net.request('gecko', url, { headers: { accept: 'application/json' } }, { waits: [3000, 8000] });
+  if (r.status !== 200 || !r.body) throw new Error(`GeckoTerminal answered ${r.status}`);
+  return r.body;
 }
 
 // Turn GeckoTerminal's format into simple rows.

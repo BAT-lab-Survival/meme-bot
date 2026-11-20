@@ -2,7 +2,8 @@
 // 1) Sellable  2) Creator powers  3) Holder spread  4) Market depth (incl. locked liquidity)
 //
 // Free data sources (no keys, no payment):
-//  - Solana public network service (api.mainnet-beta.solana.com): token rules & creator powers
+//  - Solana public network service (api.mainnet-beta.solana.com, backup: solana-rpc.publicnode.com,
+//    also free with no sign-up): token rules & creator powers
 //  - RugCheck (api.rugcheck.xyz): top holders, liquidity pools and how much of them is locked
 //  - Jupiter (lite-api.jup.ag): pretend buy-then-sell quotes ("how much would I get back?"),
 //    and token labels (meme, stocks, stablecoin, ...). Quotes only: nothing is ever signed or sent.
@@ -16,8 +17,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const net = require('./net');
 
-const RPC_URL = 'https://api.mainnet-beta.solana.com';
+const RPC_URLS = ['https://api.mainnet-beta.solana.com', 'https://solana-rpc.publicnode.com']; // main, backup
 const RUGCHECK_URL = 'https://api.rugcheck.xyz/v1/tokens';
 const JUP_QUOTE_URL = 'https://lite-api.jup.ag/swap/v1/quote';
 const JUP_TOKENS_URL = 'https://lite-api.jup.ag/tokens/v2/search';
@@ -46,17 +48,17 @@ function getSettings() {
       settingsMtime = mtime;
       delete require.cache[require.resolve(SETTINGS_PATH)];
       settings = require(SETTINGS_PATH);
-      console.log('  Loaded settings.js');
+      net.log('Loaded settings.js');
     }
   } catch (err) {
-    console.log('  settings.js has a mistake in it, keeping the previous settings:', err.message);
+    net.log('settings.js has a mistake in it, keeping the previous settings:', err.message);
     if (!settings) throw err;
   }
   return settings;
 }
 
 // ---------------- helpers ----------------
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = net.sleep;
 
 // Spaces out calls to one service so we never hammer a free API.
 function makeLimiter(gapMs) {
@@ -74,16 +76,9 @@ const rpcLimit = makeLimiter(600);
 const rugLimit = makeLimiter(1300);
 const jupLimit = makeLimiter(750);
 
-async function fetchJson(url, options, limiter) {
-  await limiter();
-  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(25_000) });
-  const text = await res.text();
-  let body = null;
-  try { body = JSON.parse(text); } catch { /* not JSON */ }
-  if (res.status === 429) limiter.backOff(15_000);
-  return { status: res.status, body, text };
-}
-const failText = (err) => (err && err.name === 'TimeoutError' ? 'no answer within 25 seconds' : (err && err.message) || 'unknown error');
+// Retries with waits (2s, 5s, 10s) and data-health tracking live in net.js.
+const fetchJson = (source, url, options, limiter) => net.request(source, url, options, { limiter });
+const failText = (err) => (err && err.message) || 'unknown error';
 
 // ---------------- facts store ----------------
 // mint -> { row, pools:{poolAddress: liquidityUsd}, lastSeen,
@@ -171,7 +166,7 @@ async function mintLoop() {
     if (!due.length) { await sleep(2000); continue; }
     let err = null;
     try {
-      const { status, body } = await fetchJson(RPC_URL, {
+      const { status, body } = await fetchJson('solana', RPC_URLS, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getMultipleAccounts', params: [due, { encoding: 'jsonParsed' }] }),
@@ -189,7 +184,6 @@ async function mintLoop() {
       err = failText(e);
     }
     if (err) {
-      console.log('  creator-powers check problem:', err);
       const at = Date.now();
       for (const m of due) { const f = facts.get(m); if (f) f.mint = { ...f.mint, at, err }; }
     }
@@ -252,7 +246,7 @@ async function holdersLoop() {
     const next = pickNext('holders', getSettings().recheck.holdersMinutes * 60_000);
     if (!next) { await sleep(2000); continue; }
     try {
-      const { status, body } = await fetchJson(`${RUGCHECK_URL}/${next.mint}/report`, {}, rugLimit);
+      const { status, body } = await fetchJson('rugcheck', `${RUGCHECK_URL}/${next.mint}/report`, {}, rugLimit);
       if (status === 200 && body) next.f.holders = { data: parseRugcheck(body), at: Date.now(), err: null };
       else next.f.holders = { ...next.f.holders, at: Date.now(), err: `RugCheck answered ${status}` };
     } catch (e) {
@@ -266,13 +260,14 @@ async function holdersLoop() {
 async function refreshSolPrice() {
   if (solUsd && Date.now() - solUsdAt < 60_000) return;
   try {
-    const { status, body } = await fetchJson(`${JUP_QUOTE_URL}?inputMint=${SOL_MINT}&outputMint=${USDC_MINT}&amount=1000000000&slippageBps=50`, {}, jupLimit);
+    const { status, body } = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${SOL_MINT}&outputMint=${USDC_MINT}&amount=1000000000&slippageBps=50`, {}, jupLimit);
     if (status === 200 && body && body.outAmount) {
       solUsd = Number(body.outAmount) / 1e6;
       solUsdAt = Date.now();
     }
-  } catch (e) {
-    console.log('  SOL price problem:', failText(e));
+  } catch {
+    // Already reported (with date and time) by net.js. The old price is kept but marked
+    // with its time, so the paper trader can see it is out of date and pause.
   }
 }
 
@@ -281,10 +276,10 @@ const noRoute = (status, text) => status === 400 && /ROUTE|TRADABLE|NOT_FOUND/i.
 async function roundTrip(mint, tradeUsd) {
   if (mint === SOL_MINT) return { data: { buyRoute: true, routeFound: true, gotBackUsd: tradeUsd, roundTripLossPct: 0, tradeUsd } };
   const lamportsIn = Math.floor((tradeUsd / solUsd) * 1e9);
-  const buy = await fetchJson(`${JUP_QUOTE_URL}?inputMint=${SOL_MINT}&outputMint=${mint}&amount=${lamportsIn}&slippageBps=1000`, {}, jupLimit);
+  const buy = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${SOL_MINT}&outputMint=${mint}&amount=${lamportsIn}&slippageBps=1000`, {}, jupLimit);
   if (noRoute(buy.status, buy.text)) return { data: { buyRoute: false, routeFound: false, tradeUsd } };
   if (buy.status !== 200 || !buy.body || !buy.body.outAmount) return { err: `Jupiter answered ${buy.status}` };
-  const sell = await fetchJson(`${JUP_QUOTE_URL}?inputMint=${mint}&outputMint=${SOL_MINT}&amount=${buy.body.outAmount}&slippageBps=1000`, {}, jupLimit);
+  const sell = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${mint}&outputMint=${SOL_MINT}&amount=${buy.body.outAmount}&slippageBps=1000`, {}, jupLimit);
   if (noRoute(sell.status, sell.text)) return { data: { buyRoute: true, routeFound: false, tradeUsd } };
   if (sell.status !== 200 || !sell.body || !sell.body.outAmount) return { err: `Jupiter answered ${sell.status}` };
   const back = Number(sell.body.outAmount) / lamportsIn;
@@ -320,7 +315,7 @@ async function labelsLoop() {
     if (!due.length) { await sleep(2000); continue; }
     let err = null;
     try {
-      const { status, body } = await fetchJson(`${JUP_TOKENS_URL}?query=${due.join(',')}`, {}, jupLimit);
+      const { status, body } = await fetchJson('jupiterTokens', `${JUP_TOKENS_URL}?query=${due.join(',')}`, {}, jupLimit);
       if (status === 200 && Array.isArray(body)) {
         const byMint = {};
         for (const t of body) byMint[t.id] = t;
@@ -337,7 +332,6 @@ async function labelsLoop() {
       err = failText(e);
     }
     if (err) {
-      console.log('  token-label problem:', err);
       const at = Date.now();
       for (const m of due) { const f = facts.get(m); if (f) f.labels = { ...f.labels, at, err }; }
     }
@@ -374,7 +368,7 @@ const CHECKING = (reason) => ({ status: 'CHECKING', reason });
 const money = (n) => '$' + Math.round(n).toLocaleString('en-US');
 const p1 = (n) => n.toFixed(1) + '%';
 const noData = (part, what) => part.err
-  ? FAIL(`Couldn't get ${what} (${part.err}). Treated as unsafe until the next try, in about a minute.`)
+  ? FAIL(`Couldn't get ${what} at ${net.stamp(part.at)} (${part.err}). Treated as unsafe until the next try, in about a minute.`)
   : CHECKING(`Waiting in line for ${what}…`);
 
 function checkCreator(f) {
@@ -516,7 +510,7 @@ function inspect() {
 // amount is in the smallest unit of inputMint (lamports for SOL), as a string.
 async function jupiterQuote(inputMint, outputMint, amount) {
   try {
-    const r = await fetchJson(`${JUP_QUOTE_URL}?inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&slippageBps=1000`, {}, jupLimit);
+    const r = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&slippageBps=1000`, {}, jupLimit);
     if (noRoute(r.status, r.text)) return { noRoute: true };
     if (r.status !== 200 || !r.body || !r.body.outAmount) return { err: `Jupiter answered ${r.status}` };
     return { outAmount: r.body.outAmount };
@@ -525,10 +519,12 @@ async function jupiterQuote(inputMint, outputMint, amount) {
   }
 }
 
-async function getSolUsd() {
+// The SOL price and WHEN it was last fetched successfully (so callers can tell if it's out of date).
+async function getSolPrice() {
   await refreshSolPrice();
-  return solUsd;
+  return { usd: solUsd, at: solUsdAt };
 }
+const solPriceAt = () => solUsdAt;
 
 // The token's last buy-then-sell-back test loss (%), used to estimate trading costs.
 function roundTripLossPct(mint) {
@@ -536,4 +532,4 @@ function roundTripLossPct(mint) {
   return f && f.quote.data && f.quote.data.routeFound ? f.quote.data.roundTripLossPct : null;
 }
 
-module.exports = { start, track, judge, nonMemeReason, getSettings, inspect, jupiterQuote, getSolUsd, roundTripLossPct, SOL_MINT };
+module.exports = { start, track, judge, nonMemeReason, getSettings, inspect, jupiterQuote, getSolPrice, solPriceAt, roundTripLossPct, SOL_MINT };

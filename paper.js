@@ -15,11 +15,15 @@ const path = require('path');
 const crypto = require('crypto');
 const checks = require('./checks');
 const feed = require('./feed');
+const net = require('./net');
 
 const DATA_DIR = path.join(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'paper-state.json');
 const LOG_FILE = path.join(DATA_DIR, 'trade-log.jsonl');
 const PRICE_FRESH_MS = 60_000;
+// If the SOL price is older than this, ALL trading pauses (no buys, no sells): every dollar
+// figure depends on it, so trading on an old one would mean buying/selling at a wrong price.
+const SOL_PRICE_MAX_AGE_MS = 2 * 60_000;
 
 // Hard limits from CLAUDE.md. Settings may be stricter, never looser.
 const MAX_TRADE_PERCENT = 3;
@@ -28,7 +32,8 @@ const MAX_TOTAL_LOSS_PERCENT = 25;
 
 let state = null;
 const prices = {}; // token -> { usdPerRaw, at, noRoute, err }
-const engine = { lastTickAt: null, lastError: null, solUsd: null, watched: 0, passingChecks: 0, signals: [] };
+const engine = { lastTickAt: null, lastError: null, lastErrorAt: null, solUsd: null, solUsdAt: null, paused: false, warnings: [], watched: 0, passingChecks: 0, signals: [] };
+const solFresh = () => { const at = checks.solPriceAt(); return !!at && Date.now() - at < SOL_PRICE_MAX_AGE_MS; };
 
 // ---------------- small helpers ----------------
 const money = (n) => (n < 0 ? '-$' : '$') + Math.abs(n).toFixed(2);
@@ -73,12 +78,11 @@ function load() {
   if (fs.existsSync(STATE_FILE)) {
     try {
       state = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-      console.log('  Paper trading: loaded saved trades from data/paper-state.json');
+      net.log('Paper trading: loaded saved trades from data/paper-state.json');
     } catch (err) {
       const backup = STATE_FILE.replace('.json', `.broken-${Date.now()}.json`);
       fs.renameSync(STATE_FILE, backup);
-      console.log(`  Paper trading: the saved file was damaged. Kept it as ${path.basename(backup)} and started fresh.`);
-      console.log('  (Every trade is also in data/trade-log.jsonl.)');
+      net.log(`Paper trading: the saved file was damaged. Kept it as ${path.basename(backup)} and started fresh. (Every trade is also in data/trade-log.jsonl.)`);
       state = null;
     }
   }
@@ -118,7 +122,7 @@ function valueOf(pos, s) {
   if (p && p.noRoute) return { usd: 0, noBuyer: true };
   if (!p || p.usdPerRaw == null) return { usd: remainingCost(pos), pending: true };
   const gross = Number(pos.rawAmount) * p.usdPerRaw;
-  return { usd: Math.max(0, gross * (1 - s.costs.extraSlippagePercent / 100) - s.costs.networkFeeUsd), fresh: Date.now() - p.at < PRICE_FRESH_MS };
+  return { usd: Math.max(0, gross * (1 - s.costs.extraSlippagePercent / 100) - s.costs.networkFeeUsd), fresh: Date.now() - p.at < PRICE_FRESH_MS, priceAt: p.at };
 }
 
 function equityOf(v, s) {
@@ -139,13 +143,14 @@ async function updatePrices(solUsd) {
     if (amt <= 0n) continue;
     const q = await checks.jupiterQuote(token, checks.SOL_MINT, amt.toString());
     if (q.noRoute) prices[token] = { usdPerRaw: null, noRoute: true, at: Date.now() };
-    else if (q.err) prices[token] = { ...(prices[token] || {}), err: q.err };
+    else if (q.err) prices[token] = { ...(prices[token] || {}), err: q.err, errAt: Date.now() };
     else prices[token] = { usdPerRaw: (Number(q.outAmount) / 1e9) * solUsd / Number(amt), at: Date.now() };
   }
 }
 
 // ---------------- pretend buy & sell ----------------
 async function paperBuy(v, key, sig, sizePct, sizeReason, equity, s, solUsd) {
+  if (!solFresh()) return; // never buy on an out-of-date SOL price
   const sizeUsd = equity * (sizePct / 100);
   if (sizeUsd > v.cash) return;
   const intoSwap = sizeUsd - s.costs.networkFeeUsd;
@@ -178,6 +183,7 @@ async function paperSell(v, key, pos, fraction, reason, s, solUsd) {
   const held = BigInt(pos.rawAmount);
   const amount = fraction >= 1 ? held : (held * BigInt(Math.round(fraction * 1e6))) / 1_000_000n;
   if (amount <= 0n) return false;
+  if (!solFresh()) return false; // never "sell" at an out-of-date SOL price; try again when it is back
   const q = await checks.jupiterQuote(pos.token, checks.SOL_MINT, amount.toString());
   if (!q.outAmount) {
     // Can't sell right now. Note it once, then keep trying every round.
@@ -258,15 +264,22 @@ async function checkExits(v, key, s, solUsd) {
 }
 
 // ---------------- safety rules ----------------
+// True when every open trade has a real, recent price (or a real "no buyer" answer).
+function allPricesFresh(v, s) {
+  return v.positions.every((pos) => { const val = valueOf(pos, s); return val.noBuyer || (!val.pending && val.fresh); });
+}
+
 async function checkRisk(v, key, s, solUsd) {
   const equity = equityOf(v, s);
-  if (v.day !== today()) {
+  // Loss limits are only judged on real, recent prices, never on old or guessed ones.
+  const fresh = allPricesFresh(v, s);
+  if (fresh && v.day !== today()) {
     v.day = today();
     v.dayStartEquity = equity;
     if (v.dailyStopped) logEvent(v, key, { type: 'INFO', reason: 'New day: the daily loss limit has reset, buying is allowed again.' });
     v.dailyStopped = false;
   }
-  if (v.status === 'running' && equity <= v.baselineUsd * (1 - s.totalLossShutdownPercent / 100)) {
+  if (fresh && v.status === 'running' && equity <= v.baselineUsd * (1 - s.totalLossShutdownPercent / 100)) {
     v.status = 'shutdown';
     v.shutdownReason = `Total loss reached ${(100 - (equity / v.baselineUsd) * 100).toFixed(1)}% (limit ${s.totalLossShutdownPercent}%): wallet value ${money(equity)} vs ${money(v.baselineUsd)}.`;
     logEvent(v, key, { type: 'INFO', reason: `SHUT DOWN. ${v.shutdownReason} Selling everything. This version stays off until you restart it.` });
@@ -275,7 +288,7 @@ async function checkRisk(v, key, s, solUsd) {
     for (const pos of [...v.positions]) await paperSell(v, key, pos, 1, 'Shutdown: total loss limit reached, selling everything.', s, solUsd);
     return;
   }
-  if (!v.dailyStopped && equity <= v.dayStartEquity * (1 - s.dailyLossStopPercent / 100)) {
+  if (fresh && !v.dailyStopped && equity <= v.dayStartEquity * (1 - s.dailyLossStopPercent / 100)) {
     v.dailyStopped = true;
     logEvent(v, key, { type: 'INFO', reason: `Daily loss limit: down ${(100 - (equity / v.dayStartEquity) * 100).toFixed(1)}% today (limit ${s.dailyLossStopPercent}%). No new buys until tomorrow. Open trades still have their stop-loss and targets.` });
   }
@@ -348,17 +361,30 @@ async function tick() {
   for (const key of Object.keys(s.versions)) {
     if (!state.versions[key]) state.versions[key] = freshVersion(s.startingWalletUsd);
   }
-  const solUsd = await checks.getSolUsd();
+  const sol = await checks.getSolPrice();
+  const solUsd = sol.usd;
   engine.solUsd = solUsd;
-  if (!solUsd) throw new Error('no SOL price yet from Jupiter');
+  engine.solUsdAt = sol.at ? net.stamp(sol.at) : null;
+  const solOk = solFresh();
+  const warnings = [];
 
   // 1) Re-price what we hold, then apply each version's selling rules and the safety rules.
-  await updatePrices(solUsd);
-  for (const [key, v] of Object.entries(state.versions)) {
-    if (!s.versions[key]) continue;
-    if (v.status === 'running') await checkExits(v, key, s, solUsd);
-    await checkRisk(v, key, s, solUsd);
+  //    Without an up-to-date SOL price: do nothing at all (no buys, no sells) and show a warning.
+  if (solOk) {
+    await updatePrices(solUsd);
+    for (const [key, v] of Object.entries(state.versions)) {
+      if (!s.versions[key]) continue;
+      if (v.status === 'running') await checkExits(v, key, s, solUsd);
+      await checkRisk(v, key, s, solUsd);
+    }
+    warnings.push(...stalePriceWarnings());
+  } else {
+    warnings.push((sol.at ? `No up-to-date SOL price since ${net.stamp(sol.at)}.` : 'No SOL price yet.')
+      + ' Paper trading is PAUSED: no buys and no sells until real prices are back (it checks every few seconds).'
+      + ' Open trades are not sold at a guessed price; their stop-loss and targets resume as soon as prices return.');
   }
+  setPaused(!solOk, warnings[0]);
+  engine.warnings = warnings;
 
   // 2) Look for new buy signals (same signals for every version).
   const lists = await Promise.allSettled([feed.getPools('new'), feed.getPools('trending')]);
@@ -368,8 +394,37 @@ async function tick() {
   engine.watched = new Set(rows.map((r) => r.token)).size;
   const signals = findSignals(rows, s);
   engine.signals = signals.map((g) => ({ symbol: g.row.symbol, token: g.row.token, pool: g.row.pool, reason: g.reason, size: sizeFor(g, s).pct }));
+  if (!solFresh()) return; // the SOL price may have gone stale while we were busy
   for (const [key, v] of Object.entries(state.versions)) {
     if (s.versions[key]) await tryBuys(v, key, signals, s, solUsd);
+  }
+}
+
+// Open trades whose own price couldn't be updated: they wait (no selling at an old price).
+function stalePriceWarnings() {
+  const out = [];
+  const seen = new Set();
+  for (const v of Object.values(state.versions)) {
+    for (const pos of v.positions) {
+      if (seen.has(pos.token)) continue;
+      seen.add(pos.token);
+      const p = prices[pos.token];
+      if (!p || p.noRoute || !p.err) continue; // not tried yet, or a real answer
+      if (p.at && Date.now() - p.at < PRICE_FRESH_MS) continue; // the last good price is still recent
+      out.push(`No fresh price for ${pos.symbol}${p.at ? ' since ' + net.stamp(p.at) : ''} (last try ${net.stamp(p.errAt)}: ${p.err}).`
+        + ' Its stop-loss and targets wait until a real price is back; it will not be sold at a guessed price.');
+    }
+  }
+  return out;
+}
+
+// Note in each version's history when trading pauses/resumes because prices are missing.
+function setPaused(on, why) {
+  if (engine.paused === on) return;
+  engine.paused = on;
+  net.log(on ? why : 'Paper trading resumed: prices are back.');
+  for (const [key, v] of Object.entries(state.versions)) {
+    logEvent(v, key, { type: 'INFO', reason: on ? why : 'Resumed: real prices are back, normal trading rules apply again.' });
   }
 }
 
@@ -378,12 +433,15 @@ async function loop() {
     try {
       await tick();
       engine.lastError = null;
+      engine.lastErrorAt = null;
     } catch (err) {
+      // Only print it when the problem changes, so a long outage doesn't flood the window.
+      if (engine.lastError !== err.message) net.log('Paper trading problem (will retry):', err.message);
       engine.lastError = err.message;
-      console.log('  Paper trading problem (will retry):', err.message);
+      engine.lastErrorAt = net.stamp();
     }
     engine.lastTickAt = new Date().toISOString();
-    try { save(); } catch (err) { console.log('  Could not save paper trades:', err.message); }
+    try { save(); } catch (err) { net.log('Could not save paper trades:', err.message); }
     let wait = 10;
     try { wait = paperSettings().priceCheckSeconds; } catch { /* keep 10 */ }
     await new Promise((r) => setTimeout(r, wait * 1000));
@@ -409,6 +467,7 @@ function summary() {
       return {
         symbol: pos.symbol, token: pos.token, pool: pos.pool, boughtAt: pos.boughtAt, spentUsd: pos.spentUsd,
         costLeftUsd: cost, valueUsd: val.usd, pct: ((val.usd - cost) / cost) * 100, pending: !!val.pending, noBuyer: !!val.noBuyer,
+        stale: !val.pending && !val.noBuyer && !val.fresh, priceAt: val.priceAt ? net.stamp(val.priceAt) : null,
         receivedUsd: pos.receivedUsd, firstTargetDone: pos.firstTargetDone, buyReason: pos.buyReason,
         peakPct: pos.peakValuePerRaw != null ? ((pos.peakValuePerRaw * Number(pos.rawAmount) - cost) / cost) * 100 : null,
       };

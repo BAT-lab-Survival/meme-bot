@@ -43,6 +43,12 @@
   .check h4 { margin:0 0 6px; font-size:13px; display:flex; justify-content:space-between; gap:8px; }
   .check p { margin:0; color:#c9cdd6; }
   .mono { font-family: ui-monospace, Consolas, monospace; font-size:12px; color:var(--muted); }
+  .health { font-size:12px; color:var(--muted); margin:-6px 0 14px; display:flex; flex-wrap:wrap; gap:4px 14px; align-items:center; }
+  .health > span { cursor:help; }
+  .h-dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; background:var(--muted); }
+  .h-OK .h-dot { background:var(--up); }
+  .h-TROUBLE { color:#fbbf24; } .h-TROUBLE .h-dot { background:#fbbf24; }
+  .h-DOWN { color:var(--down); font-weight:600; } .h-DOWN .h-dot { background:var(--down); }
 </style>
 </head>
 <body>
@@ -65,6 +71,8 @@
     <label class="sub"><input type="checkbox" id="onlyPass"> Only show PASS</label>
   </div>
 </header>
+
+<div id="health" class="health">Data health: loading…</div>
 
 <div class="wrap">
   <table>
@@ -215,7 +223,7 @@ async function load() {
     $('status').title = hidden.length ? 'Hidden (not meme coins):\n' + hidden.map((h) => `${h.symbol}: ${h.why}`).join('\n') : '';
   } catch (e) {
     $('status').className = 'err';
-    $('status').textContent = 'Could not load data (' + e.message + '). Will retry in 10s.';
+    $('status').textContent = `Problem at ${nowStamp()}: could not load the token list (${e.message}). Will retry in 10s.`;
   }
 }
 
@@ -236,6 +244,27 @@ document.querySelectorAll('th').forEach((th) => th.onclick = () => {
   if (sortKey === k) sortAsc = !sortAsc; else { sortKey = k; sortAsc = k === 'symbol' || k === 'ageMs'; }
   render();
 });
+
+
+// ---- Data health line (same on both pages) ----
+const nowStamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
+async function loadHealth() {
+  try {
+    const d = await (await fetch('/api/health')).json();
+    const words = { OK: 'working', TROUBLE: 'having trouble, retrying', DOWN: 'NOT WORKING', WAITING: 'not used yet' };
+    $('health').innerHTML = '<b>Data health:</b> ' + d.sources.map((s) => {
+      const tip = s.state === 'OK' ? `Last worked ${s.lastOk}`
+        : s.error ? `Last failed ${s.lastFail}: ${s.error}.${s.lastOk ? ' Last worked ' + s.lastOk + '.' : ' Has not worked since the bot started.'}`
+        : 'Not asked anything yet.';
+      const extra = s.state === 'TROUBLE' || s.state === 'DOWN' ? ` (last failed ${s.lastFail}: ${s.error})` : '';
+      return `<span class="h-${s.state}" title="${esc(tip)}"><span class="h-dot"></span>${esc(s.name)}: ${words[s.state]}${esc(extra)}</span>`;
+    }).join('');
+  } catch (e) {
+    $('health').innerHTML = `<b>Data health:</b> <span class="h-DOWN"><span class="h-dot"></span>can't reach the bot at ${nowStamp()}. Is its window still open?</span>`;
+  }
+}
+loadHealth();
+setInterval(loadHealth, 5000);
 
 load();
 setInterval(load, REFRESH_MS);
