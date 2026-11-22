@@ -55,7 +55,7 @@
 <header>
   <div>
     <h1>Solana Meme Coin Watch <span class="badge">Stage 3 · no wallet · pretend money only</span></h1>
-    <div class="sub"><b>Token list</b> · <a href="/paper">Paper Trading →</a></div>
+    <div class="sub"><b>Token list</b> · <a href="/paper">Paper Trading →</a> · <a href="/logout">Log out</a></div>
     <div id="status">Loading…</div>
   </div>
   <div class="controls">
@@ -97,6 +97,9 @@
 Data: GeckoTerminal, Solana public network, RugCheck, Jupiter (all free). Refreshes every 10 seconds. Red liquidity = under $5k. This page never trades; pretend trades are on the Paper Trading page.</p>
 
 <script>
+// If the login has run out (or the password was changed), go to the login page.
+const realFetch = window.fetch.bind(window);
+window.fetch = async (...args) => { const r = await realFetch(...args); if (r.status === 401) location.href = '/login'; return r; };
 const REFRESH_MS = 10000; // check results update every 10s; new tokens are fetched about every 20s
 let view = 'new', rows = [], sortKey = 'ageMs', sortAsc = true, known = new Set();
 

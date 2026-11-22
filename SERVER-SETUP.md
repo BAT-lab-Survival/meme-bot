@@ -1,0 +1,162 @@
+# Running the bot on an Ubuntu cloud server (Oracle Cloud Always Free)
+
+This puts the bot on a computer in the cloud that runs 24/7, so it keeps paper trading
+when your laptop is off. It is still **paper trading only: no wallet, no real money.**
+
+Lines in grey boxes are commands. You type (or paste) them exactly, then press Enter.
+`YOUR-SERVER-IP` means the "Public IP address" shown on your Oracle instance page.
+
+## Two things to know first
+
+- **Your Oracle SSH key file** (it looks like `ssh-key-2026-xx-xx.key`) is the key to your
+  server. Keep it in a safe folder. Never share it, and never paste its contents to anyone,
+  including Claude.
+- **Your password travels unencrypted when you open the site with plain `http://`.**
+  Someone snooping on the same Wi-Fi could read it. That's why step 7 has a safer option
+  (Option A) that needs no open internet port at all. Start with Option A.
+
+## 1. Make a package of the bot (on your laptop)
+
+Open PowerShell in the bot folder (`C:\Users\ADMIN\meme-bot`) and run:
+
+```
+git archive -o meme-bot.zip HEAD
+```
+
+This packs only the committed code. Your password file (`private.env`) and the `data`
+folder are **not** included. That's on purpose.
+
+## 2. Copy it to the server (on your laptop)
+
+```
+scp -i C:\path\to\ssh-key.key meme-bot.zip ubuntu@YOUR-SERVER-IP:~
+```
+
+## 3. Log in to the server (on your laptop)
+
+```
+ssh -i C:\path\to\ssh-key.key ubuntu@YOUR-SERVER-IP
+```
+
+From now on, every command runs **on the server**, until step 7.
+
+## 4. Install Node.js, unpack the bot, set the clock
+
+```
+sudo apt-get update
+sudo apt-get install -y unzip curl
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y nodejs
+mkdir -p ~/meme-bot && unzip -o ~/meme-bot.zip -d ~/meme-bot
+sudo timedatectl set-timezone Africa/Johannesburg
+```
+
+The last line matters: the "stop after a 10% loss in one day" rule uses the server's
+clock to decide when a new day starts. Without it the server would use UK time (UTC).
+
+## 5. Create the private settings file (password)
+
+```
+cd ~/meme-bot
+cp private.env.example private.env
+nano private.env
+```
+
+In the editor:
+- Change `BOT_PASSWORD=` to a long password of your own. You can reuse your laptop
+  password, or pick a new one.
+- For **Option A** (safest, step 7), leave `HOST=127.0.0.1`.
+  For **Option B**, change it to `HOST=0.0.0.0`.
+
+Save with **Ctrl + O**, then **Enter**, then exit with **Ctrl + X**. Next, make the file
+readable only by you:
+
+```
+chmod 600 private.env
+```
+
+Test it once:
+
+```
+node server.js
+```
+
+You should see "Password login is ON". Press **Ctrl + C** to stop it.
+
+## 6. Keep it running after crashes and reboots
+
+This registers the bot as a system service: Ubuntu starts it at boot and restarts it
+10 seconds after any crash.
+
+```
+sudo tee /etc/systemd/system/meme-bot.service > /dev/null <<'EOF'
+[Unit]
+Description=Meme coin paper-trading bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/meme-bot
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now meme-bot
+sudo systemctl status meme-bot
+```
+
+It should say **active (running)** in green. Press **q** to leave that screen.
+
+## 7. Open the website
+
+**Option A — safest (recommended): a private tunnel. No open port, password never on the open internet.**
+Keep `HOST=127.0.0.1` on the server. On your **laptop**, open a new PowerShell window and run:
+
+```
+ssh -i C:\path\to\ssh-key.key -N -L 3001:localhost:3000 ubuntu@YOUR-SERVER-IP
+```
+
+Leave that window open, then go to **http://localhost:3001** in your browser. (Port 3001
+is used so it doesn't clash with the bot on your laptop, which uses 3000.)
+
+**Option B — open on the internet (any device, e.g. your phone).**
+Set `HOST=0.0.0.0` in `private.env`, then run `sudo systemctl restart meme-bot`. Now open
+the port in **two** places:
+
+1. On the Oracle website: Instance → Subnet → Security List → **Add Ingress Rule**:
+   Source CIDR `0.0.0.0/0`, IP Protocol `TCP`, Destination port `3000`.
+2. On the server:
+   ```
+   sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 3000 -j ACCEPT
+   sudo netfilter-persistent save
+   ```
+
+Then go to **http://YOUR-SERVER-IP:3000**. The bot refuses to start in this mode if no
+password is set. After 5 wrong passwords from one address, that address is locked out
+for 15 minutes.
+
+## Everyday commands (on the server)
+
+| What | Command |
+|---|---|
+| Is it running? | `sudo systemctl status meme-bot` |
+| See live messages | `journalctl -u meme-bot -f` (Ctrl + C to leave) |
+| Restart (e.g. after changing the password) | `sudo systemctl restart meme-bot` |
+| Stop it | `sudo systemctl stop meme-bot` |
+| Stop it from starting at boot | `sudo systemctl disable meme-bot` |
+
+## Updating to a newer version of the bot
+
+Repeat steps 1 and 2 on your laptop, then run this on the server:
+
+```
+unzip -o ~/meme-bot.zip -d ~/meme-bot && sudo systemctl restart meme-bot
+```
+
+Your `private.env` and the `data` folder (trades and wallet history) are kept, because
+the package never contains them.

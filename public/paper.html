@@ -55,7 +55,7 @@
 <header>
   <div>
     <h1>Paper Trading <span class="badge">pretend money · no wallet · no real orders</span></h1>
-    <div class="sub"><a href="/">← Token list</a> · <b>Paper Trading</b> · <span id="status">Loading…</span></div>
+    <div class="sub"><a href="/">← Token list</a> · <b>Paper Trading</b> · <a href="/logout">Log out</a> · <span id="status">Loading…</span></div>
   </div>
   <button id="stopBtn" title="Halts all new buying in every version. Open trades keep their stop-loss and selling rules.">EMERGENCY STOP</button>
 </header>
@@ -76,6 +76,9 @@
 <p class="sub">All money here is pretend. Prices come from real Jupiter quotes for our exact trade size, so exchange fees and price movement are included; a network fee and extra slippage (see settings.js) are added to every buy and sell. All "+%/−%" figures are what you would actually get back after these costs. Trades are saved to the <code>data</code> folder after every change. Refreshes every 5 seconds.</p>
 
 <script>
+// If the login has run out (or the password was changed), go to the login page.
+const realFetch = window.fetch.bind(window);
+window.fetch = async (...args) => { const r = await realFetch(...args); if (r.status === 401) location.href = '/login'; return r; };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const usd = (n) => n == null ? '–' : (n < 0 ? '−$' : '$') + Math.abs(n).toFixed(2);

@@ -1,2 +1,12 @@
+# Bot memory: trades, wallet state, logs. Never committed.
 data/
 node_modules/
+
+# Private settings and secrets. Never committed.
+private.env
+*.env
+.env*
+!private.env.example
+*.pem
+*.key
+secrets/
