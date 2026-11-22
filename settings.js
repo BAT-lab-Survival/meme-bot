@@ -186,4 +186,36 @@ module.exports = {
       },
     },
   },
+
+  // ===================================================================
+  //  RECORDER — collects market data for the future learning bot. It only records:
+  //  it never buys or sells and never changes how versions A-D trade. Trading always
+  //  goes first on the internet connection. Saved in data/recorder.db.
+  //  Changes apply within ~10 seconds, no restart needed.
+  // ===================================================================
+  recorder: {
+    on: true,                 // false = stop recording (the time it is off is noted as a gap)
+    snapshotMinutes: 5,       // save a snapshot of every coin on the Newest + Trending lists this often
+    followHours: 24,          // keep following a coin this long after it was last seen on a list
+    fastForHours: 2,          // follow often for the first 2 hours (and for 1 hour after each time on a list)...
+    keepWeeks: 10,            // delete data older than this
+    maxStorageGb: 2,          // never let the recorder file grow past this (oldest days are deleted first); max 2
+    minFreeDiskGb: 1,         // pause recording if the laptop has less free disk space than this
+
+    // Following coins uses Jupiter's free price service: up to 50 coins per request.
+    // If there are more coins than these limits allow, a fair random sample is followed
+    // (the same coins for their whole 24 hours) and that is recorded.
+    normal: {
+      fastEveryMinutes: 5,    // ...price every 5 minutes while "often"...
+      slowEveryMinutes: 15,   // ...and every 15 minutes after that
+      maxRequestsPerCycle: 20, // at most 20 requests (= 1,000 coins) per 5-minute round
+      secondsBetweenRequests: 12,
+    },
+    lowData: {                // used when network.lowDataMode is true
+      fastEveryMinutes: 15,
+      slowEveryMinutes: 60,
+      maxRequestsPerCycle: 4,
+      secondsBetweenRequests: 20,
+    },
+  },
 };

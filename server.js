@@ -9,6 +9,7 @@ const path = require('path');
 const checks = require('./checks');
 const feed = require('./feed');
 const paper = require('./paper');
+const recorder = require('./recorder');
 const net = require('./net');
 const auth = require('./auth');
 
@@ -78,7 +79,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/paper') {
-    sendJson(res, 200, paper.summary());
+    sendJson(res, 200, { ...paper.summary(), recorder: recorder.summary() });
+    return;
+  }
+
+  // Recorder: export all its data to one file (runs as a separate low-priority program).
+  if (req.method === 'POST' && url.pathname === '/api/recorder/export') {
+    if (req.headers['x-owner'] !== 'yes') { sendJson(res, 403, { error: 'Not allowed' }); return; }
+    sendJson(res, 200, recorder.startExport());
     return;
   }
 
@@ -128,6 +136,7 @@ function stopNicely(why) {
   net.log(`Stopping (${why}). Saving everything first.`);
   try { net.flush(); } catch { /* best effort */ }
   try { paper.saveNow(); } catch { /* best effort */ }
+  try { recorder.stop(); } catch { /* best effort */ }
   process.exit(0);
 }
 process.on('SIGINT', () => stopNicely('Ctrl + C'));
@@ -140,6 +149,7 @@ server.listen(PORT, HOST, () => {
   net.init();
   checks.start();
   paper.start();
+  recorder.start(); // data collection for the learning bot (never trades)
   console.log('');
   console.log('  Meme coin dashboard is running (paper trading: pretend money only).');
   console.log(`  Token list:      http://localhost:${PORT}`);

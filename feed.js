@@ -59,6 +59,8 @@ function simplify(json) {
       liquidityUsd: num(a.reserve_in_usd),
       fdvUsd: num(a.fdv_usd),
       marketCapUsd: num(a.market_cap_usd), // often empty; then fully-diluted value is used instead
+      buys5m: a.transactions?.m5?.buys ?? null,
+      sells5m: a.transactions?.m5?.sells ?? null,
       buys1h: a.transactions?.h1?.buys ?? 0,
       sells1h: a.transactions?.h1?.sells ?? 0,
       createdAt: a.pool_created_at,
@@ -116,4 +118,11 @@ async function getPools(view) {
   return inFlight[view];
 }
 
-module.exports = { getPools };
+// The last token list we already have, WITHOUT asking the internet (used by the Recorder,
+// so recording never adds requests to GeckoTerminal). null if there is none yet.
+function peekPools(view) {
+  const hit = cache[view === 'trending' ? 'trending' : 'new'];
+  return hit ? hit.data : null;
+}
+
+module.exports = { getPools, peekPools };

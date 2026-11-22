@@ -88,6 +88,16 @@
   <div id="offlineList" class="empty">Loading…</div>
 </div>
 
+<div class="panel">
+  <h2>Recorder <span id="recStatus" class="status">loading</span></h2>
+  <p class="sub" id="recText" style="margin:6px 0 0">Loading…</p>
+  <div id="recStats" class="stats"></div>
+  <div id="recMore" class="sub" style="margin-top:8px"></div>
+  <div style="margin-top:10px"><button id="exportBtn">Export to one file</button> <span id="exportText" class="sub"></span></div>
+  <h3>Recorder gaps: times it recorded nothing or less (newest first)</h3>
+  <div id="recGaps" class="empty">Loading…</div>
+</div>
+
 <p class="sub">All money here is pretend. Prices come from real Jupiter quotes for our exact trade size, so exchange fees and price movement are included; a network fee and extra slippage (see settings.js) are added to every buy and sell. All "+%/−%" figures are what you would actually get back after these costs. Trades are saved to the <code>data</code> folder after every change. Refreshes every 5 seconds.</p>
 
 <script>
@@ -153,6 +163,60 @@ function renderNet(c, u, periods) {
     </tr>`).join('')}
   </table></div>` : 'None so far.';
 }
+
+// ---- Recorder panel ----
+const GAP_WORDS = { offline: 'Internet down', 'bot-off': 'Bot not running', 'list-old': 'Token list too old', 'follow-paused': 'Following paused', disk: 'Disk almost full', off: 'Recorder switched off' };
+const stampOf = (sec) => { const d = new Date(sec * 1000), p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+const lengthOf = (sec) => sec < 60 ? Math.round(sec) + ' s' : sec < 3600 ? Math.round(sec / 60) + ' min' : sec < 172800 ? (sec / 3600).toFixed(1) + ' h' : (sec / 86400).toFixed(1) + ' days';
+const count = (n) => n == null ? '–' : Number(n).toLocaleString();
+function renderRecorder(r) {
+  if (!r) return;
+  const st = r.stats;
+  const word = { recording: ['ok', 'recording'], paused: ['warn', 'partly paused'], off: ['bad', 'switched off'], starting: ['', 'starting'], 'not running': ['bad', 'not running'] }[r.status] || ['', r.status];
+  $('recStatus').className = 'status ' + word[0];
+  $('recStatus').textContent = word[1];
+  const p = r.plan;
+  $('recText').innerHTML = `Collects data for the future learning bot. <b>It never trades</b> and does not change versions A–D. Every ${p.snapshotMinutes} minutes it saves a snapshot of every meme coin on the Newest and Trending lists (taken from the list the bot already has, so no extra internet), then follows each coin for ${p.followHours} hours after it was last seen: every ${p.fastEveryMinutes} min at first, every ${p.slowEveryMinutes} min after ${p.fastForHours} hours${r.lowData ? ' (slower, because low data mode is on)' : ''}. Up to ${count(p.maxCoinsPerRound)} coins per round; if there are more, a fair sample is followed and that is recorded. Trading always goes first on the internet.`
+    + (r.lastError ? `<br><span class="down">Problem at ${esc(r.lastErrorAt)}: ${esc(r.lastError)}</span>` : '')
+    + (r.backOffUntil ? `<br><span style="color:var(--warn)">Jupiter asked us to slow down: following paused until ${esc(r.backOffUntil)}.</span>` : '');
+  if (!st) { $('recStats').innerHTML = ''; $('recMore').textContent = 'Opening the recorder file…'; return; }
+  const sampleText = st.seen24h ? `${count(st.sampled24h)} of ${count(st.seen24h)} new coins (${Math.round(st.sampled24h / st.seen24h * 100)}%)` : '–';
+  $('recStats').innerHTML = [
+    ['Coins followed now', count(st.following), `${count(st.watching)} watched in total`],
+    ['Snapshots saved', count(st.snapshots), `+ ${count(st.prices)} follow-up prices`],
+    ['Days of data', st.daysOfData.toFixed(1), st.firstAt ? 'since ' + stampOf(st.firstAt) : 'none yet'],
+    ['Storage used', size(st.bytesUsed), `limit ${size(r.limitBytes)} · ${size(r.freeDiskBytes)} free on disk`],
+    ['Data used per day', size(st.perDayBytes), `today ${size(st.bytesToday)} (estimate)`],
+    ['Followed (last 24 h)', sampleText, st.sampled24h < st.seen24h ? 'a sample: too many coins for the free limits' : 'all of them'],
+  ].map(([label, big, small]) => `<div class="stat"><span class="sub">${label}</span><b>${big}</b><span class="sub">${esc(small)}</span></div>`).join('');
+  const lc = st.lastCycle;
+  const g = st.gapSeconds24h || {};
+  const gapSum = Object.values(g).reduce((a, b) => a + b, 0);
+  $('recMore').innerHTML = (lc ? `Last round ${stampOf(lc.t)}: ${count(lc.list_rows)} list rows (${count(lc.list_coins)} coins), ${count(lc.priced)} of ${count(lc.due)} due coins priced with ${lc.requests} requests.${lc.note ? ' ' + esc(lc.note) : ''}` : 'First round starts within a minute of the bot starting, then every 5 minutes.')
+    + `<br>"What happened next" (15 min, 1 h, 4 h, 24 h after a snapshot) is filled in once 24 hours have passed: ${count(st.outcomes)} snapshots done so far.`
+    + (st.cyclesShort24h ? `<br>${st.cyclesShort24h} rounds in the last 24 h could not price every due coin (they were priced in the next round).` : '')
+    + (gapSum ? `<br>Gaps in the last 24 h: ${Object.entries(g).map(([k, s]) => `${esc(GAP_WORDS[k] || k)} ${lengthOf(s)}`).join(' · ')}.` : '')
+    + `<br>Data older than ${r.keepWeeks} weeks is deleted automatically${st.cleanup ? ` (last clean-up ${stampOf(st.cleanup.at)}: ${count(st.cleanup.deleted)} old rows, ${esc(st.cleanup.reason)})` : ''}. File: <code>${esc(r.file)}</code>`;
+  $('recGaps').className = st.gaps.length ? '' : 'empty';
+  $('recGaps').innerHTML = st.gaps.length ? `<div class="wrap history"><table>
+    <tr><th>What</th><th>From</th><th>Until</th><th class="num">Length</th></tr>
+    ${st.gaps.map((x) => `<tr><td>${esc(GAP_WORDS[x.kind] || x.kind)}<div class="sub">${esc(x.note || '')}</div></td>
+      <td class="sub">${stampOf(x.start)}</td><td class="sub">${x.end ? stampOf(x.end) : '<b class="down">still going</b>'}</td>
+      <td class="num">${lengthOf((x.end || Date.now() / 1000) - x.start)}</td></tr>`).join('')}
+  </table></div>` : 'None so far.';
+  const ex = r.exportJob;
+  $('exportBtn').disabled = ex.running;
+  $('exportText').innerHTML = ex.running ? `Exporting (started ${esc(ex.startedAt)})… this can take a few minutes. Trading carries on.`
+    : ex.error ? `<span class="down">Export did not work (${esc(ex.finishedAt)}): ${esc(ex.error)}</span>`
+    : ex.file ? `Done ${esc(ex.finishedAt)}: <code>${esc(ex.file)}</code> (${size(ex.bytes)}). This one file holds all Recorder data; copy it to the server.`
+    : 'Makes one compressed file of all Recorder data (to move it to the cloud server). Keeps only the newest export, to save disk space.';
+}
+$('exportBtn').onclick = async () => {
+  const res = await fetch('/api/recorder/export', { method: 'POST', headers: { 'x-owner': 'yes' } });
+  const d = await res.json().catch(() => ({}));
+  if (!d.ok) alert(d.error || 'That did not work.');
+  load();
+};
 
 function openTable(v) {
   if (!v.open.length) return '<div class="empty">No open trades.</div>';
@@ -237,6 +301,7 @@ async function load() {
       : '<span class="empty">Loading…</span>';
     $('versions').innerHTML = d.versions.map(versionCard).join('');
     renderNet(d.connection, d.dataUsage, d.offlinePeriods || []);
+    try { renderRecorder(d.recorder); } catch (e) { $('recText').textContent = 'Could not show the recorder: ' + e.message; }
     document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {
       if (confirm(`Restart version ${b.dataset.restart}? It will start buying again with its current wallet, and shut down again if it loses ${r.totalLossShutdownPercent}% from here.`)) post('/api/paper/restart', { version: b.dataset.restart });
     });

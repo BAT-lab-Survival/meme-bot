@@ -26,6 +26,7 @@ const SOURCES = {
   rugcheck: 'RugCheck (holders & locks)',
   jupiter: 'Jupiter (prices & sell tests)',
   jupiterTokens: 'Jupiter (token labels)',
+  recorder: 'Jupiter (Recorder prices)',
 };
 const HOST_SOURCE = {
   'api.geckoterminal.com': 'gecko',
@@ -286,10 +287,11 @@ async function probeLoop() {
 }
 
 // ---------------- priority line ----------------
-// 0 = prices of open trades (they protect money), 1 = token list (and new buys), 2 = scam checks.
-const DEFAULT_PRIORITY = { jupiter: 2, gecko: 1, solana: 2, rugcheck: 2, jupiterTokens: 2 };
-const line = { active: [0, 0, 0], waiting: [], seq: 0 };
-const activeTotal = () => line.active[0] + line.active[1] + line.active[2];
+// 0 = prices of open trades (they protect money), 1 = token list (and new buys), 2 = scam checks,
+// 3 = the Recorder (data collection only: always last, never needed for trading).
+const DEFAULT_PRIORITY = { jupiter: 2, gecko: 1, solana: 2, rugcheck: 2, jupiterTokens: 2, recorder: 3 };
+const line = { active: [0, 0, 0, 0], waiting: [], seq: 0 };
+const activeTotal = () => line.active[0] + line.active[1] + line.active[2] + line.active[3];
 // Good connection: up to 8 requests at once. Slow/shaky: 3 at once, and scam checks may use
 // only one of them, so a price check for an open trade never waits behind a scam check.
 function canStart(prio) {
@@ -297,6 +299,8 @@ function canStart(prio) {
   const max = bad ? 3 : 8;
   if (activeTotal() >= max) return false;
   if (prio === 2 && bad && line.active[2] >= 1) return false;
+  // Recorder: only on a good connection, one request at a time, and only when the line is quiet.
+  if (prio === 3 && (bad || line.active[3] >= 1 || activeTotal() >= 4)) return false;
   return true;
 }
 function pump() {
