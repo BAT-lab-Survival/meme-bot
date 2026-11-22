@@ -10,6 +10,7 @@ const checks = require('./checks');
 const feed = require('./feed');
 const paper = require('./paper');
 const recorder = require('./recorder');
+const lab = require('./lab');
 const net = require('./net');
 const auth = require('./auth');
 
@@ -79,7 +80,20 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/paper') {
-    sendJson(res, 200, { ...paper.summary(), recorder: recorder.summary() });
+    sendJson(res, 200, { ...paper.summary(), recorder: recorder.summary(), lab: lab.summary() });
+    return;
+  }
+
+  // Lab: one weekly report (plain text), and the owner's 'Run the Lab now' button.
+  if (url.pathname === '/api/lab/report') {
+    const text = lab.reportText(url.searchParams.get('name'));
+    if (text == null) { sendJson(res, 404, { error: 'No such report' }); return; }
+    sendJson(res, 200, { name: url.searchParams.get('name'), text });
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/lab/run') {
+    if (req.headers['x-owner'] !== 'yes') { sendJson(res, 403, { error: 'Not allowed' }); return; }
+    sendJson(res, 200, lab.runNow());
     return;
   }
 
@@ -150,6 +164,7 @@ server.listen(PORT, HOST, () => {
   checks.start();
   paper.start();
   recorder.start(); // data collection for the learning bot (never trades)
+  lab.start();      // weekly learning run (separate low-priority program; pretend money only)
   console.log('');
   console.log('  Meme coin dashboard is running (paper trading: pretend money only).');
   console.log(`  Token list:      http://localhost:${PORT}`);

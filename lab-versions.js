@@ -85,9 +85,9 @@ const editable = () => JSON.parse(JSON.stringify(read()));
 
 // ---------------- checking a version's rules ----------------
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
-const ENTRY_NUMBERS = ['minChange5mPercent', 'minChange1hPercent', 'maxChange1hPercent', 'minBuySellRatio',
-  'minVolume1hUsd', 'minLiquidityUsd', 'minMarketCapUsd', 'maxMarketCapUsd', 'rebuyCooldownMinutes'];
-const ENTRY_REQUIRED = ['minChange5mPercent', 'minBuySellRatio', 'minVolume1hUsd'];
+const rules = require('./rules');
+const ENTRY_NUMBERS = [...Object.keys(rules.FIELDS), 'rebuyCooldownMinutes'];
+const MAX_CONDITIONS = 4; // simple, readable rules only
 const EXIT_NUMBERS = ['takeProfitPercent', 'firstTargetPercent', 'firstSellFraction', 'secondTargetPercent',
   'trailingStartPercent', 'trailingDropPercent'];
 const SIZE_PERCENTS = ['normalPercent', 'strongPercent', 'veryStrongPercent'];
@@ -101,13 +101,15 @@ function cleanPlan(def) {
   const e = def.entry;
   if (!e || typeof e !== 'object') return { error: 'a buy rule ("entry") is required' };
   const entry = {};
-  for (const k of ENTRY_REQUIRED) if (!isNum(e[k])) return { error: `buy rule needs a number for ${k}` };
   for (const k of ENTRY_NUMBERS) {
-    if (e[k] == null) { entry[k] = null; continue; }
+    if (e[k] == null) continue; // left out = not checked
     if (!isNum(e[k])) return { error: `buy rule: ${k} must be a number or null` };
     entry[k] = e[k];
   }
-  entry.requireGraduatedFromPumpFun = !!e.requireGraduatedFromPumpFun;
+  if (e.requireGraduatedFromPumpFun) entry.requireGraduatedFromPumpFun = true;
+  const n = rules.conditionCount(entry);
+  if (n < 1) return { error: 'the buy rule needs at least one condition' };
+  if (n > MAX_CONDITIONS) return { error: `the buy rule has ${n} conditions; at most ${MAX_CONDITIONS} are allowed` };
 
   const sl = def.stopLossPercent;
   if (!isNum(sl) || sl < LIMITS.stopLossMin || sl > LIMITS.stopLossMax) {

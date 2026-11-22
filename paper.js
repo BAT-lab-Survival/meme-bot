@@ -22,6 +22,7 @@ const checks = require('./checks');
 const feed = require('./feed');
 const net = require('./net');
 const labVersions = require('./lab-versions');
+const rules = require('./rules');
 
 const DATA_DIR = process.env.BOT_DATA_DIR || path.join(__dirname, 'data'); // tests use their own folder
 const STATE_FILE = path.join(DATA_DIR, 'paper-state.json');
@@ -569,17 +570,10 @@ function findSignals(rows, e) {
   for (const row of rows) {
     const ratio = row.buys1h / Math.max(1, row.sells1h);
     const pace = row.volume1h > 0 ? (row.volume5m * 12) / row.volume1h : 0;
-    const ok = row.change5m > e.minChange5mPercent
-      && row.change1h != null
-      && (e.minChange1hPercent == null || row.change1h >= e.minChange1hPercent)
-      && (e.maxChange1hPercent == null || row.change1h <= e.maxChange1hPercent)
-      && ratio >= e.minBuySellRatio
-      && row.volume1h >= e.minVolume1hUsd
-      && (e.minLiquidityUsd == null || row.liquidityUsd >= e.minLiquidityUsd);
-    if (!ok) continue;
+    // Same check as the Lab uses when it tests rules on Recorder data (rules.js).
+    const f = rules.featuresOfRow(row, e.requireGraduatedFromPumpFun ? checks.pumpFunGraduation(row).graduated : null);
+    if (!rules.entryCheck(f, e)) continue;
     const mcap = marketCapOf(row);
-    if (e.minMarketCapUsd != null && !(mcap >= e.minMarketCapUsd)) continue;
-    if (e.maxMarketCapUsd != null && !(mcap <= e.maxMarketCapUsd)) continue;
     let extra = '';
     if (e.requireGraduatedFromPumpFun) {
       const g = checks.pumpFunGraduation(row);
@@ -805,27 +799,10 @@ function start() {
 // ---------------- for the website ----------------
 // A Lab version's rules in plain words (also handy for the Lab's weekly report).
 function describePlan(plan, s, key) {
-  const e = plan.entry;
-  const m = (n) => '$' + Math.round(n).toLocaleString('en-US');
-  const buy = [`passes all 4 scam checks`];
-  if (e.requireGraduatedFromPumpFun) buy.push('has graduated from the pump.fun launch curve to a full pool');
-  if (e.minMarketCapUsd != null || e.maxMarketCapUsd != null) buy.push(`has a market cap of ${e.minMarketCapUsd != null ? m(e.minMarketCapUsd) : '$0'}–${e.maxMarketCapUsd != null ? m(e.maxMarketCapUsd) : 'any'}`);
-  buy.push(`is up more than ${e.minChange5mPercent}% in 5 minutes`);
-  if (e.minChange1hPercent != null) buy.push(`at least ${e.minChange1hPercent}% in 1 hour`);
-  if (e.maxChange1hPercent != null) buy.push(`no more than ${e.maxChange1hPercent}% in 1 hour`);
-  buy.push(`has at least ${e.minBuySellRatio} buys per sell and ${m(e.minVolume1hUsd)}+ traded in the last hour`);
-  if (e.minLiquidityUsd != null) buy.push(`${m(e.minLiquidityUsd)}+ in its pool`);
-  const sell = [`everything at a ${stopLossFor(s, plan)}% loss`];
-  if (plan.takeProfitPercent != null) sell.push(`everything at +${plan.takeProfitPercent}%`);
-  if (plan.firstTargetPercent != null) sell.push(`${Math.round((plan.firstSellFraction ?? 0.5) * 100)}% at +${plan.firstTargetPercent}% and the rest at +${plan.secondTargetPercent}%`);
-  for (const t of plan.targets || []) sell.push(`${t.sellPercentOfOriginal}% of the original amount at +${t.atPercent}%`);
-  if (plan.trailingDropPercent != null) {
-    sell.push(plan.trailingAfterTargets
-      ? `the rest after a ${plan.trailingDropPercent}% drop from its highest point (once all targets are reached)`
-      : `everything after a ${plan.trailingDropPercent}% drop from its highest point (once it has been up ${plan.trailingStartPercent || 0}%)`);
-  }
   const z = plan.sizing || s.sizing;
-  return `Buys when a token ${buy.join(', ')}. Sells ${sell.join('; ')}. Trade size ${z.normalPercent}–${z.veryStrongPercent}% of the wallet; at most ${maxOpenFor(s, key)} open trades.`;
+  return `Buys when a token passes all 4 scam checks and: ${rules.describeEntry(plan.entry)}. `
+    + `Sells ${rules.describeExit({ ...plan, stopLossPercent: stopLossFor(s, plan) })}. `
+    + `Trade size ${z.normalPercent}–${z.veryStrongPercent}% of the wallet; at most ${maxOpenFor(s, key)} open trades.`;
 }
 
 function summary() {

@@ -13,7 +13,7 @@ Everything is paper trading (pretend money). Nothing in this plan may ever use r
 
 1. **Recorder** (built): every 5 minutes, saves a snapshot of every meme coin seen, then records what
    happened next (price 15 minutes, 1 hour, 4 hours and 24 hours later, plus the lowest and highest point).
-2. **Lab** (to build): runs automatically once a week, with no human review.
+2. **Lab** (built): runs automatically once a week (Sunday 02:00), with no human review.
    - Finds the signs that came before rises and crashes, using the Recorder's data.
    - Turns the strongest patterns into simple, readable buy and sell rules.
    - Luck check: tests each rule on a week it did not learn from. Rules that only worked on their own data are dropped.

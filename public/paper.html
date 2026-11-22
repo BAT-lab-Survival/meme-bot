@@ -82,6 +82,16 @@
 
 <div id="versions"></div>
 
+<div class="panel">
+  <h2>Lab <span id="labStatus" class="status">loading</span></h2>
+  <p class="sub" style="margin:6px 0 0">Once a week the Lab learns simple buy and sell rules from the Recorder's data, checks each one on a week it did not learn from (the luck check), and turns rules that pass into new <span class="tier tier-Explore">Explore</span> versions. It switches off Explore versions that are clearly losing after 30+ trades, and makes a <span class="tier tier-Candidate">Candidate</span> copy of any that stay profitable after 50+ trades. It never touches A–D, never switches off scam checks, and never uses real money.</p>
+  <div id="labText" class="sub" style="margin-top:8px">Loading…</div>
+  <div style="margin-top:10px"><button id="labBtn">Run the Lab now</button> <span id="labBtnText" class="sub"></span></div>
+  <h3>Weekly reports (newest first)</h3>
+  <div id="labReports" class="empty">Loading…</div>
+  <pre id="labReport" style="white-space:pre-wrap; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; max-height:520px; overflow-y:auto; font:12px/1.5 ui-monospace, Consolas, monospace; display:none"></pre>
+</div>
+
 <div class="panel" id="labPanel" style="display:none">
   <h2>Switched-off versions &amp; Lab changes</h2>
   <div id="retiredList"></div>
@@ -229,6 +239,45 @@ $('exportBtn').onclick = async () => {
   load();
 };
 
+// ---- Lab panel ----
+let labShown = null;   // report name currently shown
+let labPicked = false; // the owner clicked an older report
+function renderLab(l) {
+  if (!l) return;
+  const st = l.running ? ['warn', 'running now'] : !l.enabled ? ['bad', 'weekly runs switched off'] : l.lastRun && !l.lastRun.ok ? ['bad', 'last run had a problem'] : ['ok', 'ready'];
+  $('labStatus').className = 'status ' + st[0];
+  $('labStatus').textContent = st[1];
+  const lr = l.lastRun;
+  $('labText').innerHTML = `Runs ${esc(l.schedule)}${l.nextRun ? ` · next run <b>${esc(l.nextRun)}</b>` : ''}. It runs as a separate, low-priority program, so trading always goes first.`
+    + (l.running ? `<br><b>Running since ${esc(l.runningSince)}</b> — this can take a few minutes.` : '')
+    + (lr ? `<br>Last run: ${time(lr.finishedAt)} (${lr.trigger === 'button' ? 'button' : 'weekly'}) — ${lr.ok
+      ? (lr.result && lr.result.short ? 'not enough data yet, short report written.' : `report written; ${lr.result ? `${lr.result.started} started, ${lr.result.stopped} switched off, ${lr.result.promoted} promoted` : ''}.`)
+      : `<span class="down">problem: ${esc(lr.error)}</span>`}` : '<br>It has not run yet.');
+  $('labBtn').disabled = l.running;
+  $('labReports').className = l.reports.length ? '' : 'empty';
+  $('labReports').innerHTML = l.reports.length
+    ? l.reports.map((n) => `<button data-report="${esc(n)}" style="margin:0 6px 6px 0${n === labShown ? ';border-color:var(--accent)' : ''}">${esc(n.replace(/^lab-report-|\.txt$/g, '').replace(/^(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})/, '$1 $2:$3'))}</button>`).join('')
+    : 'No reports yet. The first one is written at the next weekly run (or press the button).';
+  document.querySelectorAll('[data-report]').forEach((b) => b.onclick = () => { labPicked = true; showReport(b.dataset.report); });
+  if (l.reports.length && (!labShown || (!labPicked && labShown !== l.reports[0]))) showReport(l.reports[0]);
+}
+async function showReport(name) {
+  labShown = name;
+  try {
+    const d = await (await fetch('/api/lab/report?name=' + encodeURIComponent(name))).json();
+    $('labReport').style.display = '';
+    $('labReport').textContent = d.text || d.error || '';
+  } catch (e) { $('labReport').textContent = 'Could not load this report: ' + e.message; }
+}
+$('labBtn').onclick = async () => {
+  if (!confirm('Run the Lab now? It may start, switch off or promote Explore versions (pretend money only).')) return;
+  const res = await fetch('/api/lab/run', { method: 'POST', headers: { 'x-owner': 'yes' } });
+  const d = await res.json().catch(() => ({}));
+  $('labBtnText').textContent = d.ok ? 'Started. The report appears below when it is done.' : (d.error || 'That did not work.');
+  labPicked = false;
+  load();
+};
+
 function openTable(v) {
   if (!v.open.length) return '<div class="empty">No open trades.</div>';
   return `<div class="wrap"><table>
@@ -337,6 +386,7 @@ async function load() {
     </table></div>` : 'Nothing yet.';
     renderNet(d.connection, d.dataUsage, d.offlinePeriods || []);
     try { renderRecorder(d.recorder); } catch (e) { $('recText').textContent = 'Could not show the recorder: ' + e.message; }
+    try { renderLab(d.lab); } catch (e) { $('labText').textContent = 'Could not show the Lab: ' + e.message; }
     document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {
       if (confirm(`Restart version ${b.dataset.restart}? It will start buying again with its current wallet, and shut down again if it loses ${r.totalLossShutdownPercent}% from here.`)) post('/api/paper/restart', { version: b.dataset.restart });
     });

@@ -235,4 +235,29 @@ module.exports = {
       secondsBetweenRequests: 20,
     },
   },
+
+  // ===================================================================
+  //  LAB — the learning part. Once a week it learns simple buy + sell rules from the
+  //  Recorder data, checks them on a week it did not learn from (luck check), and turns the
+  //  rules that pass into EXPLORE versions (pretend money only). It switches off clearly
+  //  losing Explore versions and makes Candidate copies of ones that stay profitable.
+  //  It never touches versions A-D, never switches off scam checks, never uses real money.
+  //  Reports: data/reports. The minimums below can only be made STRICTER (bigger).
+  // ===================================================================
+  lab: {
+    enabled: true,              // false = no weekly runs (the button still works)
+    runDay: 'Sunday',           // weekly run: this day...
+    runTime: '02:00',           // ...at this time (the server's clock)
+    minDaysOfData: 7,           // with less Recorder data than this, only a short report is written (min 7)
+    minLearnTrades: 50,         // a rule needs at least this many example trades in the learning weeks (min 50)
+    minTestTrades: 20,          // ...and at least this many in the newest week (luck check) (min 20)
+    switchOffAfterTrades: 30,   // an Explore version clearly losing after this many trades is switched off (min 30)
+    promoteAfterTrades: 50,     // an Explore version still profitable after this many trades gets a Candidate copy (min 50)
+    maxNewVersionsPerWeek: 4,   // new Explore versions per week at most (leaves room for later weeks' ideas)
+    maxRulesToTest: 20,         // how many of the best learned rules go to the luck check
+    swapCostPercent: 1,         // estimated exchange fee + price movement per buy and per sell (the Recorder has prices, not quotes)
+    maxSamples: 40000,          // keeps the Lab light on a small server: above this, a fair sample of coins is used
+    beamWidth: 12,              // how many rules are kept and extended at each step of the search
+    maxRunMinutes: 90,          // a run taking longer than this is stopped
+  },
 };
