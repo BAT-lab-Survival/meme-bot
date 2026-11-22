@@ -36,7 +36,11 @@
   td.num, th.num { text-align:right; white-space:nowrap; }
   td.reason { min-width:320px; color:#c9cdd6; }
   .type { font-weight:700; font-size:12px; }
-  .t-BUY { color:var(--accent); } .t-SELL { color:var(--warn); } .t-INFO { color:var(--muted); }
+  .t-BUY { color:var(--accent); } .t-SELL { color:var(--warn); } .t-INFO { color:var(--muted); } .t-RESTART { color:#38bdf8; }
+  .tier { display:inline-block; font-size:11px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; border-radius:6px; padding:2px 8px; margin-right:6px; vertical-align:2px; }
+  .tier-Candidate { color:#22c55e; border:1px solid #22c55e88; background:#22c55e1a; }
+  .tier-Explore { color:#38bdf8; border:1px solid #38bdf888; background:#38bdf81a; }
+  .tier-note { font-size:12px; color:var(--muted); margin:6px 0 0; }
   .history { max-height:420px; overflow-y:auto; }
   .empty { color:var(--muted); font-style:italic; padding:6px 0; }
   ul.signals { margin:6px 0 0; padding-left:18px; }
@@ -77,6 +81,13 @@
 </div>
 
 <div id="versions"></div>
+
+<div class="panel" id="labPanel" style="display:none">
+  <h2>Switched-off versions &amp; Lab changes</h2>
+  <div id="retiredList"></div>
+  <h3>What the Lab changed (newest first)</h3>
+  <div id="labHistory" class="empty">Nothing yet.</div>
+</div>
 
 <div class="panel">
   <h2>Internet &amp; data use</h2>
@@ -125,8 +136,8 @@ $('stopBtn').onclick = () => {
 };
 
 function statusClass(v) {
-  if (v.shutdown || v.status.startsWith('Emergency') || v.status.startsWith('Daily') || v.status.startsWith('OFFLINE')) return 'bad';
-  if (v.status.startsWith('Full') || v.status.startsWith('Internet')) return 'warn';
+  if (v.shutdown || v.status.startsWith('Emergency') || v.status.startsWith('Daily') || v.status.startsWith('OFFLINE') || v.status.startsWith('Restarting')) return 'bad';
+  if (v.status.startsWith('Full') || v.status.startsWith('Internet') || v.status.startsWith('Explore period')) return 'warn';
   return 'ok';
 }
 
@@ -240,7 +251,7 @@ function historyTable(v) {
     <tr><th>Time</th><th>Action</th><th>Token</th><th class="num">Amount</th><th class="num">Profit / loss</th><th>Reason</th></tr>
     ${v.events.map((e) => `<tr>
       <td class="sub">${time(e.time)}</td>
-      <td class="type t-${e.type}">${e.type === 'INFO' ? 'NOTE' : e.type}</td>
+      <td class="type t-${esc(e.type)}">${e.type === 'INFO' ? 'NOTE' : esc(e.type)}</td>
       <td>${esc(e.symbol || '')}</td>
       <td class="num">${e.usd != null ? usd(e.usd) : ''}</td>
       <td class="num">${e.profitUsd != null ? signed(e.profitUsd) : ''}</td>
@@ -249,14 +260,22 @@ function historyTable(v) {
   </table></div>`;
 }
 
+function tierNote(v) {
+  if (v.tier === 'Explore') {
+    return `<p class="tier-note"><b>Explore version</b>${v.addedByLab ? ' (added by the Lab)' : ''}: pretend money only, <b>can never lead to real money</b>. No daily loss stop, up to ${v.maxOpenTrades} open trades. After a big loss it sells everything and restarts with a fresh ${usd(v.startUsd)}: <b>${v.restarts} restart${v.restarts === 1 ? '' : 's'} so far</b>${v.lastRestart ? ` (last ${time(v.lastRestart.at)})` : ''}. Scam checks and the stop-loss stay on.${v.labReason ? `<br>Why the Lab started it: ${esc(v.labReason)}` : ''}${v.rulesText ? `<br>${esc(v.rulesText)}` : ''}</p>`;
+  }
+  return `<p class="tier-note"><b>Candidate version</b>${v.promotedFrom ? ` (promoted by the Lab from Explore version ${esc(v.promotedFrom)}, re-tested from zero)` : ''}: keeps all the real-money safety rules. Could only ever use real money after 200 trades, a profit on later unseen trades, and your approval.${v.labReason ? `<br>Why: ${esc(v.labReason)}` : ''}${v.rulesText ? `<br>${esc(v.rulesText)}` : ''}</p>`;
+}
+
 function versionCard(v) {
-  const pnlPct = (v.totalPnl / v.startUsd) * 100;
+  const pnlPct = (v.totalPnl / v.fundedUsd) * 100;
   return `<div class="panel">
-    <h2>${esc(v.name)} <span class="status ${statusClass(v)}">${esc(v.status)}</span></h2>
+    <h2><span class="tier tier-${esc(v.tier)}" title="${v.tier === 'Explore' ? 'Pretend money only. Can never lead to real money.' : 'Keeps all the real-money safety rules.'}">${esc(v.tier)}</span>${esc(v.name)} <span class="status ${statusClass(v)}">${esc(v.status)}</span></h2>
+    ${tierNote(v)}
     ${v.shutdown ? `<p class="down">${esc(v.shutdownReason)} It tried to sell everything and will stay off until you restart it.
       <button data-restart="${esc(v.key)}">Restart version ${esc(v.key)}</button></p>` : ''}
     <div class="stats">
-      <div class="stat"><span class="sub">Wallet value</span><b>${usd(v.equity)}</b><span class="sub">started with ${usd(v.startUsd)}</span></div>
+      <div class="stat"><span class="sub">Wallet value</span><b>${usd(v.equity)}</b><span class="sub">started with ${usd(v.startUsd)}${v.restarts ? ` · ${usd(v.fundedUsd)} put in over ${v.restarts + 1} starts` : ''}</span></div>
       <div class="stat"><span class="sub">Cash (not in trades)</span><b>${usd(v.cash)}</b></div>
       <div class="stat"><span class="sub">Total profit / loss after costs</span><b>${signed(v.totalPnl)}</b><span class="sub">${pct(pnlPct)} · closed trades: ${signed(v.realizedPnl)}</span></div>
       <div class="stat"><span class="sub">Finished trades</span><b>${v.trades}</b><span class="sub">${v.tradesCurrentRules} under current settings</span></div>
@@ -287,10 +306,12 @@ async function load() {
       return `<br><br><b>Version ${esc(k)}</b> has its own rules. It <b>buys</b> when a token passes all 4 scam checks${x.requireGraduatedFromPumpFun ? ', has graduated from the pump.fun launch curve to a full pool (like pumpswap)' : ''}${x.minMarketCapUsd != null ? `, has a market cap of ${m(x.minMarketCapUsd)}–${m(x.maxMarketCapUsd)}` : ''}, is up more than ${x.minChange5mPercent}% in 5 minutes${x.maxChange1hPercent != null ? ` but no more than ${x.maxChange1hPercent}% in 1 hour` : ''}, has at least ${x.minBuySellRatio} buys per sell and ${m(x.minVolume1hUsd || 0)}+ traded in the last hour.
         It <b>sells</b> everything at a <b>${o.stopLossPercent}% loss</b>; ${(o.targets || []).map((t) => `${t.sellPercentOfOriginal}% of the original amount at +${t.atPercent}%`).join(', ')}; then lets the rest run with no profit cap and sells it after a ${o.trailingDropPercent}% drop from its highest point.`;
     }).join('');
-    const sharedKeys = d.versions.map((v) => v.key).filter((k) => !own[k]);
+    const sharedKeys = d.versions.map((v) => v.key).filter((k) => !own[k] && !d.versions.find((v) => v.key === k).addedByLab);
+    const ex = d.explore || {};
+    const exploreText = `<br><br><b>Two tiers.</b> <span class="tier tier-Candidate">Candidate</span> versions (A–D, and any idea the Lab promotes) keep all the safety rules above. <span class="tier tier-Explore">Explore</span> versions are added by the Lab during the testing period (until ${esc(ex.endDate || '')}); they use pretend money only and <b>can never lead to real money</b>. For Explore versions only: no daily loss stop, no limit on trades per day, up to ${ex.maxOpenTrades} open trades each, up to ${ex.maxVersions} Explore versions at once (${ex.running || 0} running now), and after a ${ex.restartAfterLossPercent}% loss they sell everything and restart with a fresh ${usd(ex.startingWalletUsd)} (every restart is recorded). Scam checks, the stop-loss on every trade, the 1–3% trade size and the emergency stop still apply to them.${ex.ended ? ' <b>The Explore period has ended: Explore versions make no new buys.</b>' : ''}`;
     $('rulesText').innerHTML = `${d.versions.length} versions watch the same tokens, each with its own pretend ${usd(d.versions[0] ? d.versions[0].startUsd : 100)} wallet. Versions ${sharedKeys.join(', ')} <b>buy</b> when a token passes all 4 scam checks, is up more than ${e.minChange5mPercent}% in 5 minutes and ${e.minChange1hPercent}–${e.maxChange1hPercent}% in 1 hour, has at least ${e.minBuySellRatio} buys per sell, and has $${e.minVolume1hUsd.toLocaleString()}+ traded in the last hour and $${e.minLiquidityUsd.toLocaleString()}+ in its pool.
       Every trade has a <b>${r.stopLossPercent}% stop-loss</b>; at most <b>${r.maxOpenTrades}</b> open trades per version.
-      Losing <b>${r.dailyLossStopPercent}%</b> in a day stops new buys until tomorrow. Losing <b>${r.totalLossShutdownPercent}%</b> in total sells everything and switches that version off. Only the selling method differs between versions ${sharedKeys.join(', ')}. These safety rules apply to every version.${ownText}`;
+      Losing <b>${r.dailyLossStopPercent}%</b> in a day stops new buys until tomorrow. Losing <b>${r.totalLossShutdownPercent}%</b> in total sells everything and switches that version off. Only the selling method differs between versions ${sharedKeys.join(', ')}. These safety rules apply to every Candidate version.${ownText}${exploreText}`;
     const g = d.engine;
     const groups = g.signalGroups || [];
     $('signals').className = '';
@@ -300,6 +321,20 @@ async function load() {
       + `<div class="sub" style="margin-top:6px">Watching ${g.watched} tokens; ${g.passingChecks} pass all 4 scam checks.</div>`
       : '<span class="empty">Loading…</span>';
     $('versions').innerHTML = d.versions.map(versionCard).join('');
+    const retired = d.retired || [], hist = d.labHistory || [];
+    $('labPanel').style.display = retired.length || hist.length ? '' : 'none';
+    $('retiredList').innerHTML = retired.length ? `<div class="wrap"><table>
+      <tr><th>Version</th><th>Switched off</th><th class="num">Trades</th><th class="num">Profit / loss</th><th>Why</th></tr>
+      ${retired.map((x) => `<tr><td><span class="tier tier-${esc(x.tier)}">${esc(x.tier)}</span>${esc(x.name)}${x.stillSelling ? `<div class="sub">still selling ${x.stillSelling} open trade(s)</div>` : ''}</td>
+        <td class="sub">${x.retiredAt ? time(x.retiredAt) : ''}</td><td class="num">${x.trades}${x.restarts ? `<div class="sub">${x.restarts} restarts</div>` : ''}</td>
+        <td class="num">${signed(x.realizedPnl)}</td><td class="reason">${esc(x.reason)}</td></tr>`).join('')}
+    </table></div>` : '<div class="empty">No versions switched off yet.</div>';
+    $('labHistory').className = hist.length ? '' : 'empty';
+    $('labHistory').innerHTML = hist.length ? `<div class="wrap history"><table>
+      <tr><th>Time</th><th>What</th><th>Version</th><th>Why</th></tr>
+      ${hist.map((h) => `<tr><td class="sub">${time(h.time)}</td><td>${esc({ added: 'Started', removed: 'Switched off', promoted: 'Promoted to Candidate' }[h.action] || h.action)}</td>
+        <td>${esc(h.key)}${h.from ? ` <span class="sub">(from ${esc(h.from)})</span>` : ''}</td><td class="reason">${esc(h.reason)}</td></tr>`).join('')}
+    </table></div>` : 'Nothing yet.';
     renderNet(d.connection, d.dataUsage, d.offlinePeriods || []);
     try { renderRecorder(d.recorder); } catch (e) { $('recText').textContent = 'Could not show the recorder: ' + e.message; }
     document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {

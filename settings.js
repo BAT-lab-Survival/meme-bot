@@ -185,6 +185,23 @@ module.exports = {
         trailingDropPercent: 25,             // ...and sell it after a 25% drop from its highest point
       },
     },
+
+    // ---------- EXPLORE tier (testing period, see LEARNING-PLAN.md) ----------
+    // A-D above are "Candidate" versions: they keep ALL the safety rules above.
+    // Explore versions are added automatically by the Lab (saved in data/lab-versions.json,
+    // not here). They are pretend money only and can NEVER lead to real money.
+    // For Explore only: no daily loss stop, more open trades, and after a big loss they
+    // restart by themselves with a fresh wallet (every restart is recorded).
+    // Scam checks, stop-losses and the 1-3% trade size stay on for them too.
+    // The hard limits (8 versions, 10 open trades, 25% restart line) can only be made stricter here.
+    explore: {
+      endDate: '2027-02-28',         // after this day Explore versions make no new buys (open trades still sell normally)
+      maxVersions: 8,                // Explore versions running at once (max 8)
+      maxOpenTrades: 10,             // open trades per Explore version (max 10)
+      restartAfterLossPercent: 25,   // after losing this much: sell everything and restart with a fresh wallet (max 25)
+      startingWalletUsd: 100,        // the fresh pretend wallet for each start and restart
+      maxLabCandidates: 4,           // most Candidate versions the Lab may add by promoting Explore ideas
+    },
   },
 
   // ===================================================================

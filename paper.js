@@ -4,8 +4,13 @@
 // the price movement our own trade would cause are included automatically. On top
 // of that, every buy and sell pays an estimated network fee and extra slippage.
 //
-// Three versions run side by side on the same buy signals, each with its own
-// pretend wallet. Only the selling method differs (see settings.js -> paper.versions).
+// Several versions run side by side, each with its own pretend wallet. Two tiers:
+//  - CANDIDATE versions (A-D in settings.js, plus any the Lab promotes) keep every safety
+//    rule in CLAUDE.md: stop-loss, 10% daily loss stop, 25% total shutdown, 1-3% trades, max 3 open.
+//  - EXPLORE versions (added by the Lab, listed in data/lab-versions.json, see lab-versions.js)
+//    are pretend money only and can never lead to real money. They have no daily loss stop,
+//    up to 10 open trades, and restart with a fresh $100 after a 25% loss (recorded).
+//    Scam checks, stop-losses and the 1-3% trade size stay on for them too.
 //
 // Everything is saved to data/paper-state.json after every change (and every trade
 // is also appended to data/trade-log.jsonl), so nothing is lost if the laptop restarts.
@@ -16,6 +21,7 @@ const crypto = require('crypto');
 const checks = require('./checks');
 const feed = require('./feed');
 const net = require('./net');
+const labVersions = require('./lab-versions');
 
 const DATA_DIR = process.env.BOT_DATA_DIR || path.join(__dirname, 'data'); // tests use their own folder
 const STATE_FILE = path.join(DATA_DIR, 'paper-state.json');
@@ -51,12 +57,47 @@ const pctText = (n) => (n > 0 ? '+' : '') + n.toFixed(1) + '%';
 const today = () => new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD in local time
 const newId = () => crypto.randomBytes(5).toString('hex');
 
+// Versions added by the Lab (data/lab-versions.json), checked again here so a broken or
+// unsafe entry is skipped instead of traded. Re-read automatically when the file changes.
+const labWarned = new Set();
+function labWarn(msg) { if (!labWarned.has(msg)) { labWarned.add(msg); net.log('Lab versions: ' + msg); } }
+let labCache = { file: null, handKeys: '', ex: '', out: null };
+function labPlans(p, ex) {
+  let file;
+  try { file = labVersions.read(); } catch (err) { labWarn(err.message + ' (using only the versions in settings.js)'); file = { versions: [] }; }
+  const handKeys = Object.keys(p.versions).join(',');
+  const exKey = JSON.stringify(ex);
+  if (labCache.file === file && labCache.handKeys === handKeys && labCache.ex === exKey) return labCache.out;
+  const plans = {};
+  const info = {};
+  let exploreCount = 0;
+  for (const d of file.versions) {
+    if (!d || typeof d.key !== 'string' || !/^[A-Z]+$/.test(d.key)) { labWarn('skipped an entry without a proper version letter'); continue; }
+    if (p.versions[d.key]) { labWarn(`version ${d.key} is also in settings.js; the settings.js one is used`); continue; }
+    if (d.tier !== 'explore' && d.tier !== 'candidate') { labWarn(`version ${d.key} has an unknown tier "${d.tier}", skipped`); continue; }
+    const { plan, error } = labVersions.cleanPlan(d.plan);
+    if (error) { labWarn(`version ${d.key} skipped: ${error}`); continue; }
+    const retired = d.status !== 'active';
+    if (!retired && d.tier === 'explore' && ++exploreCount > ex.maxVersions) { labWarn(`version ${d.key} skipped: more than ${ex.maxVersions} Explore versions`); continue; }
+    plans[d.key] = plan;
+    info[d.key] = { tier: d.tier, retired, retiredReason: d.retiredReason || null, retiredAt: d.retiredAt || null,
+      createdAt: d.createdAt || null, reason: d.reason || '', promotedFrom: d.promotedFrom || null };
+  }
+  labCache = { file, handKeys, ex: exKey, out: { plans, info } };
+  return labCache.out;
+}
+
 function paperSettings() {
   const p = checks.getSettings().paper;
+  const explore = labVersions.exploreLimits(p.explore);
+  const { plans, info } = labPlans(p, explore);
   // Enforce the CLAUDE.md risk rules no matter what settings.js says.
   const num = (v, fallback) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : fallback);
   return {
     ...p,
+    versions: { ...p.versions, ...plans }, // A-D keep their own objects, so their rule fingerprints don't change
+    lab: info,                             // key -> { tier, retired, ... } for Lab versions only
+    explore,
     stopLossPercent: Math.min(num(p.stopLossPercent, 20), 100),
     maxOpenTrades: Math.max(0, Math.floor(num(p.maxOpenTrades, 3))),
     dailyLossStopPercent: Math.min(num(p.dailyLossStopPercent, MAX_DAILY_LOSS_PERCENT), MAX_DAILY_LOSS_PERCENT),
@@ -66,6 +107,14 @@ function paperSettings() {
       : Math.max(5, num(p.priceCheckSeconds, 10)),
   };
 }
+
+// Tier helpers. Everything not added by the Lab (A-D) is a Candidate.
+const tierOf = (s, key) => (s.lab[key] ? s.lab[key].tier : 'candidate');
+const isExplore = (s, key) => tierOf(s, key) === 'explore';
+const isRetired = (s, key) => !!(s.lab[key] && s.lab[key].retired);
+const maxOpenFor = (s, key) => (isExplore(s, key) ? s.explore.maxOpenTrades : s.maxOpenTrades);
+const startUsdFor = (s, key) => (isExplore(s, key) ? s.explore.startingWalletUsd : s.startingWalletUsd);
+const exploreEnded = (s) => today() > s.explore.endDate;
 
 // Buy rule for a version: its own "entry" if it has one (D), otherwise the shared one (A, B, C).
 const entryFor = (s, key) => (s.versions[key] && s.versions[key].entry) || s.entry;
@@ -79,18 +128,28 @@ function stopLossFor(s, plan) {
 // tell apart trades made BEFORE a settings change from "unseen" trades made after it.
 function rulesId(s, versionKey) {
   const scam = checks.getSettings();
+  if (s.lab[versionKey]) { // Lab versions: their own plan plus the limits of their tier
+    const plan = s.versions[versionKey];
+    const limits = isExplore(s, versionKey)
+      ? ['explore', s.explore.maxOpenTrades, s.explore.restartAfterLossPercent]
+      : ['candidate', s.maxOpenTrades, s.dailyLossStopPercent, s.totalLossShutdownPercent];
+    const labJson = JSON.stringify([plan, plan.sizing ? null : s.sizing, s.costs, limits, scam.sellable, scam.holders, scam.depth]);
+    return crypto.createHash('sha1').update(labJson).digest('hex').slice(0, 8);
+  }
   const json = JSON.stringify([s.entry, s.sizing, s.stopLossPercent, s.costs, s.versions[versionKey],
     scam.sellable, scam.holders, scam.depth]);
   return crypto.createHash('sha1').update(json).digest('hex').slice(0, 8);
 }
 
 // ---------------- saving & loading ----------------
-function freshVersion(startUsd) {
-  return {
+function freshVersion(startUsd, tier) {
+  const v = {
     cash: startUsd, baselineUsd: startUsd, status: 'running', shutdownReason: null,
     day: today(), dayStartEquity: startUsd, dailyStopped: false,
     positions: [], closed: [], events: [], lastSold: {},
   };
+  if (tier) { v.tier = tier; v.firstStartUsd = startUsd; v.restarts = []; } // Lab versions only (A-D stay as they were)
+  return v;
 }
 
 function load() {
@@ -107,10 +166,7 @@ function load() {
     }
   }
   if (!state) state = { createdAt: new Date().toISOString(), emergencyStop: false, versions: {} };
-  const s = paperSettings();
-  for (const key of Object.keys(s.versions)) {
-    if (!state.versions[key]) state.versions[key] = freshVersion(s.startingWalletUsd);
-  }
+  ensureVersions(paperSettings());
   save();
 }
 
@@ -180,7 +236,7 @@ async function paperBuy(v, key, sig, sizePct, sizeReason, equity, s, solUsd) {
   const q = await checks.jupiterQuote(checks.SOL_MINT, sig.row.token, String(lamports), 1);
   if (!q.outAmount) return; // no quote right now; it will be tried again next round
   // Things may have changed while we waited for the quote (emergency stop, loss limit, internet down).
-  if (buyBlockReason(v) || v.positions.length >= s.maxOpenTrades || sizeUsd > v.cash) return;
+  if (buyBlockReason(v, key, s) || v.positions.length >= maxOpenFor(s, key) || sizeUsd > v.cash) return;
   const slip = s.costs.extraSlippagePercent / 100;
   const raw = (BigInt(q.outAmount) * BigInt(Math.round((1 - slip) * 1e6))) / 1_000_000n;
   if (raw <= 0n) return;
@@ -349,10 +405,13 @@ function connectionBuyBlock() {
 }
 
 // Every reason a version may not buy right now, or null if it may.
-function buyBlockReason(v) {
+function buyBlockReason(v, key, s) {
   if (state.emergencyStop) return 'emergency stop';
+  if (isRetired(s, key)) return 'switched off';
+  if (v.status === 'restarting') return 'restarting after a big loss';
   if (v.status !== 'running') return 'shut down';
   if (v.dailyStopped) return 'daily loss limit';
+  if (isExplore(s, key) && exploreEnded(s)) return 'the Explore testing period has ended';
   return connectionBuyBlock();
 }
 
@@ -381,6 +440,7 @@ function possibleBuy(row) {
   const ratio = row.buys1h / Math.max(1, row.sells1h);
   const mcap = marketCapOf(row);
   return Object.keys(s.versions).some((key) => {
+    if (isRetired(s, key)) return false;
     const e = entryFor(s, key);
     if (e.requireGraduatedFromPumpFun) {
       const g = checks.pumpFunGraduation(row);
@@ -404,10 +464,72 @@ function allPricesFresh(v, s) {
   return v.positions.every((pos) => { const val = valueOf(pos, s); return val.noBuyer || (!val.pending && val.fresh); });
 }
 
+// Explore restarts: if a coin has had no buyer at all for this long during a restart,
+// it is written off as worth $0 so the restart isn't blocked forever.
+const WRITE_OFF_AFTER_MS = 10 * 60_000;
+
+// A version the Lab switched off: no buys, sell what is left at the real price, then it is hidden.
+async function retireVersion(v, key, s, solUsd) {
+  if (v.status !== 'retired') {
+    v.status = 'retired';
+    logEvent(v, key, { type: 'INFO', reason: `SWITCHED OFF by the Lab: ${s.lab[key].retiredReason || 'no reason given.'} No more buys; open trades are sold now at the real price.` });
+  }
+  for (const pos of [...v.positions]) await paperSell(v, key, pos, 1, 'Switched off by the Lab: selling everything.', s, solUsd);
+}
+
+function writeOff(v, key, pos) {
+  v.positions = v.positions.filter((p) => p !== pos);
+  const lostUsd = remainingCost(pos);
+  const totalProfit = pos.receivedUsd - pos.spentUsd;
+  v.closed.push({ ...pos, rawAmount: '0', writtenOff: true, closedAt: new Date().toISOString(), profitUsd: totalProfit, profitPct: (totalProfit / pos.spentUsd) * 100 });
+  v.lastSold[pos.token] = Date.now();
+  logEvent(v, key, { type: 'SELL', symbol: pos.symbol, token: pos.token, usd: 0, profitUsd: -lostUsd, costUsd: 0,
+    reason: `Written off during the restart: no exchange would buy ${pos.symbol} for ${WRITE_OFF_AFTER_MS / 60_000} minutes, so it is counted as worth $0 (loss ${money(-lostUsd)}).` });
+}
+
+// Explore versions only: after a big loss, sell everything, then start again with a fresh wallet.
+// (No daily loss stop and no total shutdown for them. Stop-losses still apply to every trade.)
+async function checkExploreRisk(v, key, s, solUsd, equity, fresh) {
+  const ex = s.explore;
+  if (fresh && v.day !== today()) { v.day = today(); v.dayStartEquity = equity; } // only shown on the page
+  if (fresh && v.status === 'running' && equity <= v.baselineUsd * (1 - ex.restartAfterLossPercent / 100)) {
+    const lossPct = 100 - (equity / v.baselineUsd) * 100;
+    v.status = 'restarting';
+    v.restartPending = { at: new Date().toISOString(), valueBeforeUsd: equity, lossPercent: lossPct, baselineUsd: v.baselineUsd };
+    logEvent(v, key, { type: 'INFO', reason: `Lost ${lossPct.toFixed(1)}% (restart line ${ex.restartAfterLossPercent}%): wallet value ${money(equity)} vs ${money(v.baselineUsd)}. Explore version: selling everything, then starting again with a fresh ${money(ex.startingWalletUsd)} (pretend money).` });
+  }
+  if (v.status !== 'restarting') return;
+  const since = Date.parse(v.restartPending.at);
+  for (const pos of [...v.positions]) {
+    if (valueOf(pos, s).noBuyer && Date.now() - since >= WRITE_OFF_AFTER_MS) { writeOff(v, key, pos); continue; }
+    await paperSell(v, key, pos, 1, `Restart: the ${ex.restartAfterLossPercent}% loss line was reached, selling everything first.`, s, solUsd);
+  }
+  if (v.positions.length) return; // still selling; try again next round
+  if (!Array.isArray(v.restarts)) v.restarts = [];
+  const start = ex.startingWalletUsd;
+  const r = {
+    number: v.restarts.length + 1, at: new Date().toISOString(), lossSeenAt: v.restartPending.at,
+    lossPercent: v.restartPending.lossPercent, valueBeforeUsd: v.restartPending.valueBeforeUsd,
+    baselineUsd: v.restartPending.baselineUsd, cashLeftUsd: v.cash, topUpUsd: start - v.cash, newWalletUsd: start,
+    closedTradesBefore: v.closed.length,
+  };
+  v.restarts.push(r);
+  v.cash = start;
+  v.baselineUsd = start;
+  v.day = today();
+  v.dayStartEquity = start;
+  v.status = 'running';
+  delete v.restartPending;
+  logEvent(v, key, { type: 'RESTART', usd: start, restart: r,
+    reason: `RESTART #${r.number}: everything sold, ${money(r.cashLeftUsd)} was left of ${money(r.baselineUsd)} (lost ${r.lossPercent.toFixed(1)}%). Starting again with a fresh ${money(start)} of pretend money. Earlier trades stay in the history.` });
+}
+
 async function checkRisk(v, key, s, solUsd) {
+  if (isRetired(s, key)) return retireVersion(v, key, s, solUsd);
   const equity = equityOf(v, s);
   // Loss limits are only judged on real, recent prices, never on old or guessed ones.
   const fresh = allPricesFresh(v, s);
+  if (isExplore(s, key)) return checkExploreRisk(v, key, s, solUsd, equity, fresh);
   if (fresh && v.day !== today()) {
     v.day = today();
     v.dayStartEquity = equity;
@@ -477,8 +599,8 @@ function findSignals(rows, e) {
   return [...best.values()].sort((a, b) => b.row.volume1h - a.row.volume1h);
 }
 
-function sizeFor(sig, s) {
-  const z = s.sizing;
+function sizeFor(sig, s, key) {
+  const z = (key && s.versions[key] && s.versions[key].sizing) || s.sizing; // Lab versions may have their own (1-3%)
   const paceText = `last 5 min traded at ${sig.pace.toFixed(1)}× the hour's average pace`;
   let pct = z.normalPercent;
   let why = `Size ${z.normalPercent}% of the wallet (normal).`;
@@ -494,15 +616,15 @@ function sizeFor(sig, s) {
 }
 
 async function tryBuys(v, key, signals, s, solUsd) {
-  if (buyBlockReason(v)) return;
+  if (buyBlockReason(v, key, s) || !signals) return;
   const cooldownMs = (entryFor(s, key).rebuyCooldownMinutes || 0) * 60_000;
   for (const sig of signals) {
-    if (v.positions.length >= s.maxOpenTrades) return;
-    if (buyBlockReason(v)) return; // the owner may press the button (or the internet drop) while we wait for a quote
+    if (v.positions.length >= maxOpenFor(s, key)) return;
+    if (buyBlockReason(v, key, s)) return; // the owner may press the button (or the internet drop) while we wait for a quote
     const token = sig.row.token;
     if (v.positions.some((p) => p.token === token)) continue;
     if (v.lastSold[token] && Date.now() - v.lastSold[token] < cooldownMs) continue;
-    const { pct, why } = sizeFor(sig, s);
+    const { pct, why } = sizeFor(sig, s, key);
     await paperBuy(v, key, sig, pct, why, equityOf(v, s), s, solUsd);
   }
 }
@@ -524,7 +646,12 @@ const LIST_MAX_AGE_MS = 3 * 60_000;
 
 function ensureVersions(s) {
   for (const key of Object.keys(s.versions)) {
-    if (!state.versions[key]) state.versions[key] = freshVersion(s.startingWalletUsd);
+    if (state.versions[key] || isRetired(s, key)) continue;
+    const info = s.lab[key];
+    state.versions[key] = freshVersion(startUsdFor(s, key), info ? info.tier : null);
+    if (info) {
+      logEvent(state.versions[key], key, { type: 'INFO', reason: `Started by the Lab as ${isExplore(s, key) ? 'an EXPLORE version (pretend money only, can never lead to real money)' : 'a CANDIDATE version (all safety rules)'}${info.promotedFrom ? `, promoted from Explore version ${info.promotedFrom}` : ''}, with ${money(startUsdFor(s, key))}. ${info.reason}`.trim() });
+    }
   }
 }
 
@@ -589,11 +716,12 @@ async function scanTick() {
   const byRule = new Map(); // one signal list per distinct buy rule
   const groups = [];
   for (const key of Object.keys(s.versions)) {
+    if (isRetired(s, key)) continue;
     const e = entryFor(s, key);
     if (!byRule.has(e)) {
       const list = findSignals(safe, e);
       byRule.set(e, list);
-      groups.push({ versions: [], signals: list.map((g) => ({ symbol: g.row.symbol, token: g.row.token, pool: g.row.pool, reason: g.reason, size: sizeFor(g, s).pct })) });
+      groups.push({ versions: [], signals: list.map((g) => ({ symbol: g.row.symbol, token: g.row.token, pool: g.row.pool, reason: g.reason, size: sizeFor(g, s, key).pct })) });
       byRule.get(e).group = groups[groups.length - 1];
     }
     byRule.get(e).group.versions.push(key);
@@ -603,7 +731,7 @@ async function scanTick() {
   await withLock(async () => {
     if (!solFresh() || net.isOffline()) return; // the SOL price may have gone stale while we were busy
     for (const [key, v] of Object.entries(state.versions)) {
-      if (s.versions[key]) await tryBuys(v, key, byRule.get(entryFor(s, key)), s, engine.solUsd);
+      if (s.versions[key] && !isRetired(s, key)) await tryBuys(v, key, byRule.get(entryFor(s, key)), s, engine.solUsd);
     }
   });
 }
@@ -675,9 +803,40 @@ function start() {
 }
 
 // ---------------- for the website ----------------
+// A Lab version's rules in plain words (also handy for the Lab's weekly report).
+function describePlan(plan, s, key) {
+  const e = plan.entry;
+  const m = (n) => '$' + Math.round(n).toLocaleString('en-US');
+  const buy = [`passes all 4 scam checks`];
+  if (e.requireGraduatedFromPumpFun) buy.push('has graduated from the pump.fun launch curve to a full pool');
+  if (e.minMarketCapUsd != null || e.maxMarketCapUsd != null) buy.push(`has a market cap of ${e.minMarketCapUsd != null ? m(e.minMarketCapUsd) : '$0'}–${e.maxMarketCapUsd != null ? m(e.maxMarketCapUsd) : 'any'}`);
+  buy.push(`is up more than ${e.minChange5mPercent}% in 5 minutes`);
+  if (e.minChange1hPercent != null) buy.push(`at least ${e.minChange1hPercent}% in 1 hour`);
+  if (e.maxChange1hPercent != null) buy.push(`no more than ${e.maxChange1hPercent}% in 1 hour`);
+  buy.push(`has at least ${e.minBuySellRatio} buys per sell and ${m(e.minVolume1hUsd)}+ traded in the last hour`);
+  if (e.minLiquidityUsd != null) buy.push(`${m(e.minLiquidityUsd)}+ in its pool`);
+  const sell = [`everything at a ${stopLossFor(s, plan)}% loss`];
+  if (plan.takeProfitPercent != null) sell.push(`everything at +${plan.takeProfitPercent}%`);
+  if (plan.firstTargetPercent != null) sell.push(`${Math.round((plan.firstSellFraction ?? 0.5) * 100)}% at +${plan.firstTargetPercent}% and the rest at +${plan.secondTargetPercent}%`);
+  for (const t of plan.targets || []) sell.push(`${t.sellPercentOfOriginal}% of the original amount at +${t.atPercent}%`);
+  if (plan.trailingDropPercent != null) {
+    sell.push(plan.trailingAfterTargets
+      ? `the rest after a ${plan.trailingDropPercent}% drop from its highest point (once all targets are reached)`
+      : `everything after a ${plan.trailingDropPercent}% drop from its highest point (once it has been up ${plan.trailingStartPercent || 0}%)`);
+  }
+  const z = plan.sizing || s.sizing;
+  return `Buys when a token ${buy.join(', ')}. Sells ${sell.join('; ')}. Trade size ${z.normalPercent}–${z.veryStrongPercent}% of the wallet; at most ${maxOpenFor(s, key)} open trades.`;
+}
+
 function summary() {
   const s = paperSettings();
-  const versions = Object.entries(state.versions).filter(([key]) => s.versions[key]).map(([key, v]) => {
+  const keys = Object.keys(s.versions).filter((key) => state.versions[key] && !isRetired(s, key));
+  const versions = keys.map((key) => [key, state.versions[key]]).map(([key, v]) => {
+    const explore = isExplore(s, key);
+    const restarts = Array.isArray(v.restarts) ? v.restarts : [];
+    // Money put in: the first wallet plus every top-up at an Explore restart (A-D: just the first wallet).
+    const fundedUsd = (v.firstStartUsd ?? s.startingWalletUsd) + restarts.reduce((sum, r) => sum + (r.topUpUsd || 0), 0);
+    const maxOpen = maxOpenFor(s, key);
     const equity = equityOf(v, s);
     const wins = v.closed.filter((c) => c.profitUsd > 0).length;
     const realized = v.closed.reduce((sum, c) => sum + c.profitUsd, 0);
@@ -696,30 +855,48 @@ function summary() {
     });
     let status = 'Running: looking for buys';
     if (v.status === 'shutdown') status = 'SHUT DOWN';
+    else if (v.status === 'restarting') status = 'Restarting: selling everything after a big loss';
     else if (state.emergencyStop) status = 'Emergency stop: no buying';
     else if (v.dailyStopped) status = 'Daily loss limit hit: no buying until tomorrow';
+    else if (explore && exploreEnded(s)) status = `Explore period ended (${s.explore.endDate}): no new buys`;
     else if (net.isOffline()) status = 'OFFLINE: no buying';
     else if (engine.reconnect) status = 'Internet just came back: no buying yet';
-    else if (v.positions.length >= s.maxOpenTrades) status = `Full (${s.maxOpenTrades} open trades)`;
+    else if (v.positions.length >= maxOpen) status = `Full (${maxOpen} open trades)`;
+    const info = s.lab[key];
     return {
       key, name: s.versions[key].name, status, shutdown: v.status === 'shutdown', shutdownReason: v.shutdownReason,
-      startUsd: s.startingWalletUsd, cash: v.cash, equity, open,
-      totalPnl: equity - s.startingWalletUsd, realizedPnl: realized,
+      tier: explore ? 'Explore' : 'Candidate', canLeadToRealMoney: labVersions.canLeadToRealMoney(tierOf(s, key)),
+      addedByLab: !!info, promotedFrom: info ? info.promotedFrom : null, labReason: info ? info.reason : null,
+      createdAt: info ? info.createdAt : null, rulesText: info ? describePlan(s.versions[key], s, key) : null,
+      maxOpenTrades: maxOpen, restarts: restarts.length, lastRestart: restarts.length ? restarts[restarts.length - 1] : null, fundedUsd,
+      startUsd: startUsdFor(s, key), cash: v.cash, equity, open,
+      totalPnl: equity - fundedUsd, realizedPnl: realized,
       trades: v.closed.length, wins, winRate: v.closed.length ? (wins / v.closed.length) * 100 : null,
       tradesCurrentRules: v.closed.filter((c) => c.rulesId === currentRules).length,
       totalCosts: [...v.closed, ...v.positions].reduce((sum, p) => sum + (p.costUsd || 0), 0),
       dayStartEquity: v.dayStartEquity, events: v.events.slice(-300).reverse(),
     };
   });
+  // Versions the Lab switched off: hidden from the main list, but their results are kept.
+  const retired = Object.keys(s.lab).filter((key) => isRetired(s, key) && state.versions[key]).map((key) => {
+    const v = state.versions[key];
+    const realized = v.closed.reduce((sum, c) => sum + c.profitUsd, 0);
+    return { key, name: s.versions[key].name, tier: isExplore(s, key) ? 'Explore' : 'Candidate', retiredAt: s.lab[key].retiredAt,
+      reason: s.lab[key].retiredReason, trades: v.closed.length, realizedPnl: realized, stillSelling: v.positions.length,
+      restarts: Array.isArray(v.restarts) ? v.restarts.length : 0 };
+  });
+  let labHistory = [];
+  try { labHistory = labVersions.read().history.slice(-30).reverse(); } catch { /* shown as empty */ }
   const price = Number((checks.getSettings().network || {}).hotspotPricePerGb);
   return {
-    emergencyStop: state.emergencyStop, versions,
+    emergencyStop: state.emergencyStop, versions, retired, labHistory,
+    explore: { ...s.explore, ended: exploreEnded(s), running: versions.filter((x) => x.tier === 'Explore').length },
     engine: { ...engine, reconnect: engine.reconnect ? { at: net.stamp(engine.reconnect.at), until: net.stamp(engine.reconnect.until) } : null },
     connection: net.connection(),
     dataUsage: { ...net.dataUsage(), pricePerGb: Number.isFinite(price) && price > 0 ? price : null },
     offlinePeriods: net.offlinePeriods(),
     rules: { stopLossPercent: s.stopLossPercent, maxOpenTrades: s.maxOpenTrades, dailyLossStopPercent: s.dailyLossStopPercent, totalLossShutdownPercent: s.totalLossShutdownPercent, entry: s.entry,
-      own: Object.fromEntries(Object.entries(s.versions).filter(([, p]) => p.entry).map(([k, p]) => [k, { entry: p.entry, stopLossPercent: stopLossFor(s, p), targets: p.targets || [], trailingDropPercent: p.trailingDropPercent }])) },
+      own: Object.fromEntries(Object.entries(s.versions).filter(([k, p]) => p.entry && !s.lab[k]).map(([k, p]) => [k, { entry: p.entry, stopLossPercent: stopLossFor(s, p), targets: p.targets || [], trailingDropPercent: p.trailingDropPercent }])) },
   };
 }
 
@@ -751,4 +928,6 @@ function restartVersion(key) {
 
 const saveNow = () => { if (state) save(); };
 
-module.exports = { start, summary, setEmergencyStop, restartVersion, saveNow };
+module.exports = { start, summary, setEmergencyStop, restartVersion, saveNow, describePlan,
+  // for the tests only
+  _test: { load, paperSettings, checkRisk, checkExits, tryBuys, rulesId, buyBlockReason, prices, state: () => state, equityOf } };

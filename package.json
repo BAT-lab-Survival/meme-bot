@@ -6,8 +6,9 @@
   "scripts": {
     "start": "node server.js",
     "test-offline": "node test/offline-simulation.js",
-    "test-quick": "node test/net-priority.js && node test/net-partial-outage.js && node test/low-data.js && node test/recorder.js",
+    "test-quick": "node test/net-priority.js && node test/net-partial-outage.js && node test/low-data.js && node test/recorder.js && node test/explore.js",
     "export-recorder": "node export-recorder.js",
-    "test-recorder": "node test/recorder.js"
+    "test-recorder": "node test/recorder.js",
+    "test-explore": "node test/explore.js"
   }
 }
