@@ -167,7 +167,12 @@ async function load() {
     const r = d.rules, e = r.entry;
     const own = r.own || {};
     const ownText = Object.entries(own).map(([k, o]) => {
-      const x = o.entry, m = (n) => ' is up more than ${e.minChange5mPercent}% in 5 minutes and ${e.minChange1hPercent}–${e.maxChange1hPercent}% in 1 hour, has at least ${e.minBuySellRatio} buys per sell, and has $${e.minVolume1hUsd.toLocaleString()}+ traded in the last hour and $${e.minLiquidityUsd.toLocaleString()}+ in its pool.
+      const x = o.entry, m = (n) => '$' + Number(n).toLocaleString();
+      return `<br><br><b>Version ${esc(k)}</b> has its own rules. It <b>buys</b> when a token passes all 4 scam checks${x.requireGraduatedFromPumpFun ? ', has graduated from the pump.fun launch curve to a full pool (like pumpswap)' : ''}${x.minMarketCapUsd != null ? `, has a market cap of ${m(x.minMarketCapUsd)}–${m(x.maxMarketCapUsd)}` : ''}, is up more than ${x.minChange5mPercent}% in 5 minutes${x.maxChange1hPercent != null ? ` but no more than ${x.maxChange1hPercent}% in 1 hour` : ''}, has at least ${x.minBuySellRatio} buys per sell and ${m(x.minVolume1hUsd || 0)}+ traded in the last hour.
+        It <b>sells</b> everything at a <b>${o.stopLossPercent}% loss</b>; ${(o.targets || []).map((t) => `${t.sellPercentOfOriginal}% of the original amount at +${t.atPercent}%`).join(', ')}; then lets the rest run with no profit cap and sells it after a ${o.trailingDropPercent}% drop from its highest point.`;
+    }).join('');
+    const sharedKeys = d.versions.map((v) => v.key).filter((k) => !own[k]);
+    $('rulesText').innerHTML = `${d.versions.length} versions watch the same tokens, each with its own pretend ${usd(d.versions[0] ? d.versions[0].startUsd : 100)} wallet. Versions ${sharedKeys.join(', ')} <b>buy</b> when a token passes all 4 scam checks, is up more than ${e.minChange5mPercent}% in 5 minutes and ${e.minChange1hPercent}–${e.maxChange1hPercent}% in 1 hour, has at least ${e.minBuySellRatio} buys per sell, and has $${e.minVolume1hUsd.toLocaleString()}+ traded in the last hour and $${e.minLiquidityUsd.toLocaleString()}+ in its pool.
       Every trade has a <b>${r.stopLossPercent}% stop-loss</b>; at most <b>${r.maxOpenTrades}</b> open trades per version.
       Losing <b>${r.dailyLossStopPercent}%</b> in a day stops new buys until tomorrow. Losing <b>${r.totalLossShutdownPercent}%</b> in total sells everything and switches that version off. Only the selling method differs between versions ${sharedKeys.join(', ')}. These safety rules apply to every version.${ownText}`;
     const g = d.engine;
@@ -178,60 +183,6 @@ async function load() {
       : `<span class="empty">none right now.</span>`}</div>`).join('')
       + `<div class="sub" style="margin-top:6px">Watching ${g.watched} tokens; ${g.passingChecks} pass all 4 scam checks.</div>`
       : '<span class="empty">Loading…</span>';
-    $('versions').innerHTML = d.versions.map(versionCard).join('');
-    document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {
-      if (confirm(`Restart version ${b.dataset.restart}? It will start buying again with its current wallet, and shut down again if it loses ${r.totalLossShutdownPercent}% from here.`)) post('/api/paper/restart', { version: b.dataset.restart });
-    });
-    const solText = g.solUsd ? ` · SOL ${g.solUsd.toFixed(2)} (price from ${g.solUsdAt})` : '';
-    $('status').className = g.lastError ? 'down' : 'sub';
-    $('status').textContent = g.lastError
-      ? `Problem at ${g.lastErrorAt}: ${g.lastError} (retrying)`
-      : `Engine last ran ${g.lastTickAt ? new Date(g.lastTickAt).toLocaleTimeString() : '…'}${solText}`;
-  } catch (err) {
-    $('status').className = 'down';
-    $('status').textContent = `Problem at ${nowStamp()}: could not reach the bot (${err.message}). Is its window still open?`;
-  }
-}
-
-
-// ---- Data health line (same on both pages) ----
-const nowStamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
-async function loadHealth() {
-  try {
-    const d = await (await fetch('/api/health')).json();
-    const words = { OK: 'working', TROUBLE: 'having trouble, retrying', DOWN: 'NOT WORKING', WAITING: 'not used yet' };
-    $('health').innerHTML = '<b>Data health:</b> ' + d.sources.map((s) => {
-      const tip = s.state === 'OK' ? `Last worked ${s.lastOk}`
-        : s.error ? `Last failed ${s.lastFail}: ${s.error}.${s.lastOk ? ' Last worked ' + s.lastOk + '.' : ' Has not worked since the bot started.'}`
-        : 'Not asked anything yet.';
-      const extra = s.state === 'TROUBLE' || s.state === 'DOWN' ? ` (last failed ${s.lastFail}: ${s.error})` : '';
-      return `<span class="h-${s.state}" title="${esc(tip)}"><span class="h-dot"></span>${esc(s.name)}: ${words[s.state]}${esc(extra)}</span>`;
-    }).join('');
-  } catch (e) {
-    $('health').innerHTML = `<b>Data health:</b> <span class="h-DOWN"><span class="h-dot"></span>can't reach the bot at ${nowStamp()}. Is its window still open?</span>`;
-  }
-}
-loadHealth();
-setInterval(loadHealth, 5000);
-
-load();
-setInterval(load, 5000);
-</script>
-</body>
-</html>
- + Number(n).toLocaleString();
-      return `<br><br><b>Version ${esc(k)}</b> has its own rules. It <b>buys</b> when a token passes all 4 scam checks${x.requireGraduatedFromPumpFun ? ', has graduated from the pump.fun launch curve to a full pool (like pumpswap)' : ''}${x.minMarketCapUsd != null ? `, has a market cap of ${m(x.minMarketCapUsd)}–${m(x.maxMarketCapUsd)}` : ''}, is up more than ${x.minChange5mPercent}% in 5 minutes${x.maxChange1hPercent != null ? ` but no more than ${x.maxChange1hPercent}% in 1 hour` : ''}, has at least ${x.minBuySellRatio} buys per sell and ${x.minVolume1hUsd.toLocaleString()}+ traded in the last hour.
-        It <b>sells</b> everything at a <b>${o.stopLossPercent}% loss</b>; ${o.targets.map((t) => `${t.sellPercentOfOriginal}% of the original amount at +${t.atPercent}%`).join(', ')}; then lets the rest run with no profit cap and sells it after a ${o.trailingDropPercent}% drop from its highest point.`;
-    }).join('');
-    const sharedKeys = d.versions.map((v) => v.key).filter((k) => !own[k]);
-    $('rulesText').innerHTML = `${d.versions.length} versions watch the same tokens, each with its own pretend ${usd(d.versions[0] ? d.versions[0].startUsd : 100)} wallet. Versions ${sharedKeys.join(', ')} <b>buy</b> when a token passes all 4 scam checks, is up more than ${e.minChange5mPercent}% in 5 minutes and ${e.minChange1hPercent}–${e.maxChange1hPercent}% in 1 hour, has at least ${e.minBuySellRatio} buys per sell, and has $${e.minVolume1hUsd.toLocaleString()}+ traded in the last hour and $${e.minLiquidityUsd.toLocaleString()}+ in its pool.
-      Every trade has a <b>${r.stopLossPercent}% stop-loss</b>; at most <b>${r.maxOpenTrades}</b> open trades per version.
-      Losing <b>${r.dailyLossStopPercent}%</b> in a day stops new buys until tomorrow. Losing <b>${r.totalLossShutdownPercent}%</b> in total sells everything and switches that version off. Only the selling method differs between versions.`;
-    const g = d.engine;
-    $('signals').className = g.signals.length ? '' : 'empty';
-    $('signals').innerHTML = g.signals.length
-      ? `<ul class="signals">${g.signals.map((x) => `<li><b>${tokenLink(x.symbol, x.pool)}</b> (size ${x.size}%) — <span class="sub">${esc(x.reason)}</span></li>`).join('')}</ul>`
-      : `None right now. Watching ${g.watched} tokens; ${g.passingChecks} pass all 4 scam checks, but none of those also meet the buy rule.`;
     $('versions').innerHTML = d.versions.map(versionCard).join('');
     document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {
       if (confirm(`Restart version ${b.dataset.restart}? It will start buying again with its current wallet, and shut down again if it loses ${r.totalLossShutdownPercent}% from here.`)) post('/api/paper/restart', { version: b.dataset.restart });
