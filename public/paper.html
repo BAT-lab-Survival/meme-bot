@@ -48,6 +48,10 @@
   .h-OK .h-dot { background:var(--up); }
   .h-TROUBLE { color:#fbbf24; } .h-TROUBLE .h-dot { background:#fbbf24; }
   .h-DOWN { color:var(--down); font-weight:600; } .h-DOWN .h-dot { background:var(--down); }
+  .h-OFFLINE { color:var(--down); font-weight:600; } .h-OFFLINE .h-dot { background:var(--down); }
+  .net-banner { border-radius:10px; padding:10px 14px; margin-bottom:14px; font-weight:600; }
+  .net-off { background:#7f1d1d; border:1px solid #ef4444; color:#fff; font-size:16px; }
+  .net-slow { background:#fbbf2422; border:1px solid #fbbf24; color:#fbbf24; }
   .banner.warn { background:#fbbf2422; border:1px solid var(--warn); color:var(--warn); }
 </style>
 </head>
@@ -60,6 +64,7 @@
   <button id="stopBtn" title="Halts all new buying in every version. Open trades keep their stop-loss and selling rules.">EMERGENCY STOP</button>
 </header>
 
+<div id="offline"></div>
 <div id="health" class="health">Data health: loading…</div>
 
 <div id="banner"></div>
@@ -72,6 +77,16 @@
 </div>
 
 <div id="versions"></div>
+
+<div class="panel">
+  <h2>Internet &amp; data use</h2>
+  <div id="netText" class="sub" style="margin-top:6px">Loading…</div>
+  <div id="dataStats" class="stats"></div>
+  <div id="dataMore" class="sub" style="margin-top:8px"></div>
+  <h3>Times the bot could not watch the market (newest first)</h3>
+  <p class="sub" style="margin:0 0 6px">Internet down, or the bot not running (power cut, crash, restart). Results from these times may be affected: trades could not be watched, and sells right after carry a note.</p>
+  <div id="offlineList" class="empty">Loading…</div>
+</div>
 
 <p class="sub">All money here is pretend. Prices come from real Jupiter quotes for our exact trade size, so exchange fees and price movement are included; a network fee and extra slippage (see settings.js) are added to every buy and sell. All "+%/−%" figures are what you would actually get back after these costs. Trades are saved to the <code>data</code> folder after every change. Refreshes every 5 seconds.</p>
 
@@ -100,9 +115,43 @@ $('stopBtn').onclick = () => {
 };
 
 function statusClass(v) {
-  if (v.shutdown || v.status.startsWith('Emergency') || v.status.startsWith('Daily')) return 'bad';
-  if (v.status.startsWith('Full')) return 'warn';
+  if (v.shutdown || v.status.startsWith('Emergency') || v.status.startsWith('Daily') || v.status.startsWith('OFFLINE')) return 'bad';
+  if (v.status.startsWith('Full') || v.status.startsWith('Internet')) return 'warn';
   return 'ok';
+}
+
+// ---- Internet & data use panel ----
+const size = (b) => b == null ? '–' : b >= 1024 ** 3 ? (b / 1024 ** 3).toFixed(2) + ' GB' : b >= 1024 ** 2 ? (b / 1024 ** 2).toFixed(1) + ' MB' : Math.round(b / 1024) + ' KB';
+function renderNet(c, u, periods) {
+  if (!c || !u) return;
+  const q = { GOOD: '<span class="up">good</span>', SLOW: '<span style="color:var(--warn)">slow</span>', SHAKY: '<span style="color:var(--warn)">shaky</span>', OFFLINE: '<span class="down">OFFLINE</span>' }[c.quality] || esc(c.quality);
+  $('netText').innerHTML = `Connection: <b>${q}</b>${c.offline ? ` since ${esc(c.offlineSince)}` : ''} · `
+    + `${c.failedLastMinute} of ${c.triesLastMinute} tries failed in the last minute · `
+    + `answers take about ${c.averageAnswerSeconds ?? '–'} s · waits up to ${c.waitLimitSeconds} s before trying again · `
+    + `Low data mode: <b>${c.lowDataMode ? 'ON' : 'off'}</b> <span title="settings.js → network → lowDataMode">(switch in settings.js)</span>`
+    + (c.lastPeriod ? `<br>Last time offline: ${esc(c.lastPeriod.start)} to ${esc(c.lastPeriod.end)} (${esc(c.lastPeriod.length)}).` : '');
+  const cost = (b) => u.pricePerGb ? `<span class="sub"> ≈ ${(b / 1024 ** 3 * u.pricePerGb).toFixed(2)} at ${u.pricePerGb}/GB</span>` : '';
+  $('dataStats').innerHTML = [
+    ['Data used, last hour', u.lastHourBytes],
+    ['Data used today', u.todayBytes],
+    ['Average per hour', u.averagePerHourBytes],
+    ['Estimate per day (24 h)', u.estimatePerDayBytes],
+    ['Estimate per 30 days', u.estimatePer30DaysBytes],
+  ].map(([label, b]) => `<div class="stat"><span class="sub">${label}</span><b>${size(b)}</b>${cost(b)}</div>`).join('');
+  $('dataMore').innerHTML = `Averages are over the last ${u.measuredHours.toFixed(1)} hours the bot was running (out of the last 24). These are the bot's own internet use, measured on the connection, including about 5% for network overhead. Opening these web pages uses no internet: they come from this computer.`
+    + (u.todayBySource.length ? `<br>Today by source: ${u.todayBySource.map((s) => `${esc(s.name)} ${size(s.bytes)}`).join(' · ')}` : '')
+    + (u.days.length > 1 ? `<br>Last days: ${u.days.map((d) => `${esc(d.day)}: ${size(d.bytes)}`).join(' · ')}` : '')
+    + (u.pricePerGb ? '' : '<br>Tip: put your hotspot price per GB in settings.js (network → hotspotPricePerGb) to see the cost here.');
+  $('offlineList').className = periods.length ? '' : 'empty';
+  $('offlineList').innerHTML = periods.length ? `<div class="wrap history"><table>
+    <tr><th>What</th><th>From</th><th>Until</th><th class="num">Length</th></tr>
+    ${periods.map((p) => `<tr>
+      <td>${p.kind === 'internet' ? '<span class="down">Internet down</span>' : '<span style="color:var(--warn)">Bot not running</span>'}${p.note ? `<div class="sub">${esc(p.note)}</div>` : ''}</td>
+      <td class="sub">${esc(p.start)}</td>
+      <td class="sub">${p.ongoing ? '<b class="down">still going</b>' : esc(p.end)}</td>
+      <td class="num">${esc(p.length)}</td>
+    </tr>`).join('')}
+  </table></div>` : 'None so far.';
 }
 
 function openTable(v) {
@@ -187,6 +236,7 @@ async function load() {
       + `<div class="sub" style="margin-top:6px">Watching ${g.watched} tokens; ${g.passingChecks} pass all 4 scam checks.</div>`
       : '<span class="empty">Loading…</span>';
     $('versions').innerHTML = d.versions.map(versionCard).join('');
+    renderNet(d.connection, d.dataUsage, d.offlinePeriods || []);
     document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {
       if (confirm(`Restart version ${b.dataset.restart}? It will start buying again with its current wallet, and shut down again if it loses ${r.totalLossShutdownPercent}% from here.`)) post('/api/paper/restart', { version: b.dataset.restart });
     });
@@ -207,15 +257,23 @@ const nowStamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, 
 async function loadHealth() {
   try {
     const d = await (await fetch('/api/health')).json();
-    const words = { OK: 'working', TROUBLE: 'having trouble, retrying', DOWN: 'NOT WORKING', WAITING: 'not used yet' };
+    const words = { OK: 'working', TROUBLE: 'having trouble, retrying', DOWN: 'NOT WORKING', WAITING: 'not used yet', OFFLINE: 'paused (internet down)' };
     $('health').innerHTML = '<b>Data health:</b> ' + d.sources.map((s) => {
       const tip = s.state === 'OK' ? `Last worked ${s.lastOk}`
         : s.error ? `Last failed ${s.lastFail}: ${s.error}.${s.lastOk ? ' Last worked ' + s.lastOk + '.' : ' Has not worked since the bot started.'}`
         : 'Not asked anything yet.';
       const extra = s.state === 'TROUBLE' || s.state === 'DOWN' ? ` (last failed ${s.lastFail}: ${s.error})` : '';
       return `<span class="h-${s.state}" title="${esc(tip)}"><span class="h-dot"></span>${esc(s.name)}: ${words[s.state]}${esc(extra)}</span>`;
-    }).join('');
+    }).join('') + (d.connection && d.connection.lowDataMode ? ' <span title="settings.js → network.lowDataMode">· <b>Low data mode ON</b></span>' : '');
+    // Internet connection banner: OFFLINE (red) or slow/shaky (yellow).
+    const c = d.connection || {};
+    $('offline').innerHTML = c.offline
+      ? `<div class="net-banner net-off">OFFLINE since ${esc(c.offlineSince)} (${esc(c.offlineForText)}). The internet looks down: no buys, and open trades are not sold at old prices. The bot tests the connection every 30 seconds${c.lastProbe ? ` (last test ${esc(c.lastProbe.at)}: ${c.lastProbe.ok ? 'answered' : 'no answer'})` : ''} and resumes by itself.</div>`
+      : c.quality === 'SLOW' || c.quality === 'SHAKY'
+        ? `<div class="net-banner net-slow">Internet is ${c.quality === 'SLOW' ? 'SLOW' : 'SHAKY'}: ${c.failedLastMinute} of ${c.triesLastMinute} tries failed in the last minute, answers take about ${c.averageAnswerSeconds ?? '?'} s (waiting up to ${c.waitLimitSeconds} s). Open-trade prices go first, then the token list, then scam checks.</div>`
+        : '';
   } catch (e) {
+    $('offline').innerHTML = '';
     $('health').innerHTML = `<b>Data health:</b> <span class="h-DOWN"><span class="h-dot"></span>can't reach the bot at ${nowStamp()}. Is its window still open?</span>`;
   }
 }

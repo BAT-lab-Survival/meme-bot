@@ -49,6 +49,10 @@
   .h-OK .h-dot { background:var(--up); }
   .h-TROUBLE { color:#fbbf24; } .h-TROUBLE .h-dot { background:#fbbf24; }
   .h-DOWN { color:var(--down); font-weight:600; } .h-DOWN .h-dot { background:var(--down); }
+  .h-OFFLINE { color:var(--down); font-weight:600; } .h-OFFLINE .h-dot { background:var(--down); }
+  .net-banner { border-radius:10px; padding:10px 14px; margin-bottom:14px; font-weight:600; }
+  .net-off { background:#7f1d1d; border:1px solid #ef4444; color:#fff; font-size:16px; }
+  .net-slow { background:#fbbf2422; border:1px solid #fbbf24; color:#fbbf24; }
 </style>
 </head>
 <body>
@@ -72,6 +76,7 @@
   </div>
 </header>
 
+<div id="offline"></div>
 <div id="health" class="health">Data health: loading…</div>
 
 <div class="wrap">
@@ -254,15 +259,23 @@ const nowStamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, 
 async function loadHealth() {
   try {
     const d = await (await fetch('/api/health')).json();
-    const words = { OK: 'working', TROUBLE: 'having trouble, retrying', DOWN: 'NOT WORKING', WAITING: 'not used yet' };
+    const words = { OK: 'working', TROUBLE: 'having trouble, retrying', DOWN: 'NOT WORKING', WAITING: 'not used yet', OFFLINE: 'paused (internet down)' };
     $('health').innerHTML = '<b>Data health:</b> ' + d.sources.map((s) => {
       const tip = s.state === 'OK' ? `Last worked ${s.lastOk}`
         : s.error ? `Last failed ${s.lastFail}: ${s.error}.${s.lastOk ? ' Last worked ' + s.lastOk + '.' : ' Has not worked since the bot started.'}`
         : 'Not asked anything yet.';
       const extra = s.state === 'TROUBLE' || s.state === 'DOWN' ? ` (last failed ${s.lastFail}: ${s.error})` : '';
       return `<span class="h-${s.state}" title="${esc(tip)}"><span class="h-dot"></span>${esc(s.name)}: ${words[s.state]}${esc(extra)}</span>`;
-    }).join('');
+    }).join('') + (d.connection && d.connection.lowDataMode ? ' <span title="settings.js → network.lowDataMode">· <b>Low data mode ON</b></span>' : '');
+    // Internet connection banner: OFFLINE (red) or slow/shaky (yellow).
+    const c = d.connection || {};
+    $('offline').innerHTML = c.offline
+      ? `<div class="net-banner net-off">OFFLINE since ${esc(c.offlineSince)} (${esc(c.offlineForText)}). The internet looks down: no buys, and open trades are not sold at old prices. The bot tests the connection every 30 seconds${c.lastProbe ? ` (last test ${esc(c.lastProbe.at)}: ${c.lastProbe.ok ? 'answered' : 'no answer'})` : ''} and resumes by itself.</div>`
+      : c.quality === 'SLOW' || c.quality === 'SHAKY'
+        ? `<div class="net-banner net-slow">Internet is ${c.quality === 'SLOW' ? 'SLOW' : 'SHAKY'}: ${c.failedLastMinute} of ${c.triesLastMinute} tries failed in the last minute, answers take about ${c.averageAnswerSeconds ?? '?'} s (waiting up to ${c.waitLimitSeconds} s). Open-trade prices go first, then the token list, then scam checks.</div>`
+        : '';
   } catch (e) {
+    $('offline').innerHTML = '';
     $('health').innerHTML = `<b>Data health:</b> <span class="h-DOWN"><span class="h-dot"></span>can't reach the bot at ${nowStamp()}. Is its window still open?</span>`;
   }
 }

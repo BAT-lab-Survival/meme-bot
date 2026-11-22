@@ -59,6 +59,27 @@ function getSettings() {
   }
   return settings;
 }
+net.setSettingsGetter(getSettings); // so net.js can read settings.network
+
+// ---------------- low data mode (settings.js -> network) ----------------
+// Scam-check results are kept longer, and (optionally) only tokens close to a buy rule are checked.
+function recheckMs(minutes) {
+  const c = net.cfg();
+  return minutes * 60_000 * (c.lowDataMode ? Math.max(1, Number(c.lowData.recheckTimes) || 5) : 1);
+}
+let interestFilter = null; // given by the paper trader: "could this token become a buy soon?"
+function setInterestFilter(fn) { interestFilter = fn; }
+function skippedToSaveData(f) {
+  const c = net.cfg();
+  if (!c.lowDataMode || c.lowData.onlyCheckPossibleBuys === false || !interestFilter || !f.row) return false;
+  try { return !interestFilter(f.row); } catch { return false; }
+}
+// Background workers: rest while the internet is down, and go slower on a bad connection.
+async function workerPause() {
+  while (net.isOffline()) await sleep(2000);
+  const extra = net.backgroundPauseMs();
+  if (extra) await sleep(extra);
+}
 
 // ---------------- helpers ----------------
 const sleep = net.sleep;
@@ -80,7 +101,8 @@ const rugLimit = makeLimiter(1300);
 const jupLimit = makeLimiter(750);
 
 // Retries with waits (2s, 5s, 10s) and data-health tracking live in net.js.
-const fetchJson = (source, url, options, limiter) => net.request(source, url, options, { limiter });
+// priority: 0 = open-trade prices, 1 = buys, 2 = scam checks (net.js serves them in that order on a bad connection).
+const fetchJson = (source, url, options, limiter, priority) => net.request(source, url, options, { limiter, priority });
 const failText = (err) => (err && err.message) || 'unknown error';
 
 // ---------------- facts store ----------------
@@ -126,7 +148,7 @@ function pickNext(partName, maxAgeMs) {
   const minLiq = getSettings().depth.minLiquidityUsd;
   let best = null;
   for (const [mint, f] of facts) {
-    if (!isActive(f)) continue;
+    if (!isActive(f) || skippedToSaveData(f)) continue;
     const liquid = liquidityOf(f) >= minLiq;
     if (!isStale(f[partName], liquid ? maxAgeMs : maxAgeMs * 5)) continue;
     const never = f[partName].at == null;
@@ -138,10 +160,10 @@ function pickNext(partName, maxAgeMs) {
 
 // Pick a batch of tokens whose `partName` is due, never-checked first.
 // maxAgeMs may be a number, or a function (facts) -> number.
-function dueBatch(partName, maxAgeMs, size) {
+function dueBatch(partName, maxAgeMs, size, saveData = false) {
   const ageFor = typeof maxAgeMs === 'function' ? maxAgeMs : () => maxAgeMs;
   return [...facts.entries()]
-    .filter(([, f]) => isActive(f) && isStale(f[partName], ageFor(f)))
+    .filter(([, f]) => isActive(f) && !(saveData && skippedToSaveData(f)) && isStale(f[partName], ageFor(f)))
     .sort((a, b) => (a[1][partName].at ?? 0) - (b[1][partName].at ?? 0))
     .slice(0, size)
     .map(([m]) => m);
@@ -167,7 +189,8 @@ function parseMintAccount(acc) {
 
 async function mintLoop() {
   for (;;) {
-    const due = dueBatch('mint', getSettings().recheck.creatorPowersMinutes * 60_000, MINTS_PER_RPC_CALL);
+    await workerPause();
+    const due = dueBatch('mint', recheckMs(getSettings().recheck.creatorPowersMinutes), MINTS_PER_RPC_CALL, true);
     if (!due.length) { await sleep(2000); continue; }
     let err = null;
     try {
@@ -248,7 +271,8 @@ function parseRugcheck(r) {
 
 async function holdersLoop() {
   for (;;) {
-    const next = pickNext('holders', getSettings().recheck.holdersMinutes * 60_000);
+    await workerPause();
+    const next = pickNext('holders', recheckMs(getSettings().recheck.holdersMinutes));
     if (!next) { await sleep(2000); continue; }
     try {
       const { status, body } = await fetchJson('rugcheck', `${RUGCHECK_URL}/${next.mint}/report`, {}, rugLimit);
@@ -265,7 +289,8 @@ async function holdersLoop() {
 async function refreshSolPrice() {
   if (solUsd && Date.now() - solUsdAt < 60_000) return;
   try {
-    const { status, body } = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${SOL_MINT}&outputMint=${USDC_MINT}&amount=1000000000&slippageBps=50`, {}, jupLimit);
+    // Priority 0: every price of an open trade depends on the SOL price.
+    const { status, body } = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${SOL_MINT}&outputMint=${USDC_MINT}&amount=1000000000&slippageBps=50`, {}, jupLimit, 0);
     if (status === 200 && body && body.outAmount) {
       solUsd = Number(body.outAmount) / 1e6;
       solUsdAt = Date.now();
@@ -293,12 +318,13 @@ async function roundTrip(mint, tradeUsd) {
 
 async function quoteLoop() {
   for (;;) {
+    await workerPause();
     const s = getSettings();
     await refreshSolPrice();
-    let target = pickNext('quote', s.recheck.tradeTestMinutes * 60_000);
+    let target = pickNext('quote', recheckMs(s.recheck.tradeTestMinutes));
     if (!target) {
       // Re-test if the test trade size in settings changed.
-      const changed = [...facts.entries()].find(([, f]) => isActive(f) && f.quote.data && f.quote.data.tradeUsd !== s.depth.testTradeUsd);
+      const changed = [...facts.entries()].find(([, f]) => isActive(f) && !skippedToSaveData(f) && f.quote.data && f.quote.data.tradeUsd !== s.depth.testTradeUsd);
       if (changed) target = { mint: changed[0], f: changed[1] };
     }
     if (!target || !solUsd) { await sleep(1000); continue; }
@@ -316,6 +342,7 @@ async function quoteLoop() {
 // Token labels from Jupiter (e.g. "meme", "stocks", "stablecoin"), used to hide non-meme tokens.
 async function labelsLoop() {
   for (;;) {
+    await workerPause();
     const due = dueBatch('labels', (f) => {
       const d = f.labels.data;
       return d && d.launchpad === 'pump.fun' && !d.graduatedPool ? LABELS_NOT_GRADUATED_MAX_AGE_MS : LABELS_MAX_AGE_MS;
@@ -502,6 +529,11 @@ function judge(row) {
     holders: checkHolders(f, s),
     depth: checkDepth(f, s),
   };
+  if (skippedToSaveData(f)) {
+    for (const c of Object.values(checks)) {
+      if (c.status === 'CHECKING') c.reason = 'Skipped to save data (low data mode is on): this token is not close to any buy rule right now. It gets checked as soon as it is.';
+    }
+  }
   const statuses = Object.values(checks).map((c) => c.status);
   const overall = statuses.includes('FAIL') ? 'FAIL' : statuses.includes('CHECKING') ? 'CHECKING' : 'PASS';
   const extra = f.holders.data ? { totalHolders: f.holders.data.totalHolders, rugcheckRisks: f.holders.data.risks } : {};
@@ -534,9 +566,10 @@ function inspect() {
 // ---------------- helpers for the paper-trading engine ----------------
 // A Jupiter price quote (just a question: "how much would I get?"). Nothing is signed or sent.
 // amount is in the smallest unit of inputMint (lamports for SOL), as a string.
-async function jupiterQuote(inputMint, outputMint, amount) {
+// priority: 0 = price of an open trade / a sell (default), 1 = a buy.
+async function jupiterQuote(inputMint, outputMint, amount, priority = 0) {
   try {
-    const r = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&slippageBps=1000`, {}, jupLimit);
+    const r = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&slippageBps=1000`, {}, jupLimit, priority);
     if (noRoute(r.status, r.text)) return { noRoute: true };
     if (r.status !== 200 || !r.body || !r.body.outAmount) return { err: `Jupiter answered ${r.status}` };
     return { outAmount: r.body.outAmount };
@@ -558,4 +591,4 @@ function roundTripLossPct(mint) {
   return f && f.quote.data && f.quote.data.routeFound ? f.quote.data.roundTripLossPct : null;
 }
 
-module.exports = { start, track, judge, nonMemeReason, getSettings, inspect, jupiterQuote, getSolPrice, solPriceAt, roundTripLossPct, pumpFunGraduation, SOL_MINT };
+module.exports = { start, track, judge, nonMemeReason, getSettings, inspect, jupiterQuote, getSolPrice, solPriceAt, roundTripLossPct, pumpFunGraduation, setInterestFilter, SOL_MINT };

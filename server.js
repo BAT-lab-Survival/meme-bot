@@ -73,7 +73,7 @@ const server = http.createServer(async (req, res) => {
 
   // Data health: is each data source working right now?
   if (url.pathname === '/api/health') {
-    sendJson(res, 200, { now: net.stamp(), sources: net.report() });
+    sendJson(res, 200, { now: net.stamp(), sources: net.report(), connection: net.connection() });
     return;
   }
 
@@ -104,10 +104,42 @@ const server = http.createServer(async (req, res) => {
   res.end('Not found');
 });
 
-checks.start();
-paper.start();
+// Only one copy of the bot may run (two would trade the same pretend wallets). The web address
+// works like a lock: if it is already taken, another copy is running, so this one stops BEFORE
+// starting any trading. Exit code 3 tells keeper.js "already running, try again later".
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.log('');
+    console.log(`  The bot is ALREADY RUNNING (maybe started automatically when Windows started).`);
+    console.log(`  Nothing to do: just open http://localhost:${PORT} in your browser.`);
+    console.log('');
+    process.exit(3);
+  }
+  throw err;
+});
+
+// Started by keeper.js (automatic start / restart after a crash): stop when the keeper stops.
+if (process.send) process.on('disconnect', () => { stopNicely('the keeper stopped'); });
+
+let stopping = false;
+function stopNicely(why) {
+  if (stopping) return;
+  stopping = true;
+  net.log(`Stopping (${why}). Saving everything first.`);
+  try { net.flush(); } catch { /* best effort */ }
+  try { paper.saveNow(); } catch { /* best effort */ }
+  process.exit(0);
+}
+process.on('SIGINT', () => stopNicely('Ctrl + C'));
+process.on('SIGTERM', () => stopNicely('asked to stop'));
 
 server.listen(PORT, HOST, () => {
+  // Remember our process number, so stop-bot.bat can stop exactly this bot.
+  const dataDir = process.env.BOT_DATA_DIR || path.join(__dirname, 'data');
+  try { fs.mkdirSync(dataDir, { recursive: true }); fs.writeFileSync(path.join(dataDir, 'bot.pid'), String(process.pid)); } catch { /* not important */ }
+  net.init();
+  checks.start();
+  paper.start();
   console.log('');
   console.log('  Meme coin dashboard is running (paper trading: pretend money only).');
   console.log(`  Token list:      http://localhost:${PORT}`);
@@ -118,7 +150,11 @@ server.listen(PORT, HOST, () => {
   console.log(auth.PASSWORD
     ? '  Password login is ON (password comes from private.env or BOT_PASSWORD).'
     : '  Password login is OFF (no password set). Fine on this laptop only.');
-  console.log('  Keep this window open; the pretend trading runs while it is open.');
-  console.log('  To stop it, click this window and press Ctrl + C.');
+  if (process.send) {
+    console.log('  Running in the background (automatic start). To stop it: double-click stop-bot.bat.');
+  } else {
+    console.log('  Keep this window open; the pretend trading runs while it is open.');
+    console.log('  To stop it, click this window and press Ctrl + C.');
+  }
   console.log('');
 });

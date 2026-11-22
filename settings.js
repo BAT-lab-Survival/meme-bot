@@ -73,6 +73,34 @@ module.exports = {
   },
 
   // ===================================================================
+  //  INTERNET CONNECTION — for slow, shaky or limited internet (phone hotspot).
+  //  Changes apply within ~10 seconds, no restart needed.
+  // ===================================================================
+  network: {
+    // LOW DATA MODE: set to true to use much less internet data (for example on a phone
+    // hotspot). Set back to false for normal mode. What it changes is listed under lowData.
+    lowDataMode: false,
+
+    // How long to wait for an answer before giving up on one try, in seconds.
+    // The bot waits longer by itself when answers are slow, up to maxTimeoutSeconds.
+    timeoutSeconds: 30,
+    maxTimeoutSeconds: 90,
+
+    // Optional: what your hotspot data costs per GB (any currency), e.g. 2.5.
+    // If set, the Paper Trading page also shows the estimated cost. null = don't show.
+    hotspotPricePerGb: null,
+
+    // Used only when lowDataMode is true:
+    lowData: {
+      tokenListSeconds: 60,        // refresh the first page of the token list every 60s (normal: 20s)
+      morePagesMinutes: 10,        // refresh pages 2-3 every 10 minutes (normal: 1.5 minutes)
+      recheckTimes: 5,             // keep scam-check results 5x longer before checking again
+      onlyCheckPossibleBuys: true, // run scam checks only on tokens close to a buy rule (skip the rest)
+      priceCheckSeconds: 15,       // re-price open trades every 15s (normal: priceCheckSeconds below)
+    },
+  },
+
+  // ===================================================================
   //  PAPER TRADING (Stage 3) — pretend trades only. No wallet, no real money.
   //  Changes here apply within ~10 seconds, no restart needed.
   //  The safety rules from CLAUDE.md are also enforced inside the code:

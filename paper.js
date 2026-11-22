@@ -17,7 +17,7 @@ const checks = require('./checks');
 const feed = require('./feed');
 const net = require('./net');
 
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.BOT_DATA_DIR || path.join(__dirname, 'data'); // tests use their own folder
 const STATE_FILE = path.join(DATA_DIR, 'paper-state.json');
 const LOG_FILE = path.join(DATA_DIR, 'trade-log.jsonl');
 const PRICE_FRESH_MS = 60_000;
@@ -30,9 +30,19 @@ const MAX_TRADE_PERCENT = 3;
 const MAX_DAILY_LOSS_PERCENT = 10;
 const MAX_TOTAL_LOSS_PERCENT = 25;
 
+// After the internet comes back: no new buys for at least this long, AND until every open
+// trade, the SOL price and the token list have fresh data from after the reconnect.
+const BUY_BLOCK_AFTER_RECONNECT_MS = 5 * 60_000;
+// Sells within this time after the bot was blind (offline / not running) get a note saying so.
+const BLIND_NOTE_MS = 5 * 60_000;
+
 let state = null;
 const prices = {}; // token -> { usdPerRaw, at, noRoute, err }
-const engine = { lastTickAt: null, lastError: null, lastErrorAt: null, solUsd: null, solUsdAt: null, paused: false, warnings: [], watched: 0, passingChecks: 0, signalGroups: [] };
+const engine = { lastTickAt: null, lastError: null, lastErrorAt: null, solUsd: null, solUsdAt: null, paused: false, warnings: [], watched: 0, passingChecks: 0, signalGroups: [],
+  reconnect: null, // { at, until } after the internet came back, until buying is allowed again
+  listAt: null,    // when the token list used for buy signals was really fetched
+};
+const loopErrors = { price: null, scan: null };
 const solFresh = () => { const at = checks.solPriceAt(); return !!at && Date.now() - at < SOL_PRICE_MAX_AGE_MS; };
 
 // ---------------- small helpers ----------------
@@ -51,7 +61,9 @@ function paperSettings() {
     maxOpenTrades: Math.max(0, Math.floor(num(p.maxOpenTrades, 3))),
     dailyLossStopPercent: Math.min(num(p.dailyLossStopPercent, MAX_DAILY_LOSS_PERCENT), MAX_DAILY_LOSS_PERCENT),
     totalLossShutdownPercent: Math.min(num(p.totalLossShutdownPercent, MAX_TOTAL_LOSS_PERCENT), MAX_TOTAL_LOSS_PERCENT),
-    priceCheckSeconds: Math.max(5, num(p.priceCheckSeconds, 10)),
+    priceCheckSeconds: net.lowDataMode()
+      ? Math.max(5, num(net.cfg().lowData.priceCheckSeconds, 15))
+      : Math.max(5, num(p.priceCheckSeconds, 10)),
   };
 }
 
@@ -149,7 +161,8 @@ async function updatePrices(solUsd) {
   for (const t of Object.keys(prices)) if (!held[t]) delete prices[t];
   for (const [token, amt] of Object.entries(held)) {
     if (amt <= 0n) continue;
-    const q = await checks.jupiterQuote(token, checks.SOL_MINT, amt.toString());
+    if (net.isOffline()) return; // keep the old prices (marked with their time); they are never sold at
+    const q = await checks.jupiterQuote(token, checks.SOL_MINT, amt.toString(), 0); // top priority
     if (q.noRoute) prices[token] = { usdPerRaw: null, noRoute: true, at: Date.now() };
     else if (q.err) prices[token] = { ...(prices[token] || {}), err: q.err, errAt: Date.now() };
     else prices[token] = { usdPerRaw: (Number(q.outAmount) / 1e9) * solUsd / Number(amt), at: Date.now() };
@@ -164,8 +177,10 @@ async function paperBuy(v, key, sig, sizePct, sizeReason, equity, s, solUsd) {
   const intoSwap = sizeUsd - s.costs.networkFeeUsd;
   if (intoSwap <= 0) return;
   const lamports = Math.floor((intoSwap / solUsd) * 1e9);
-  const q = await checks.jupiterQuote(checks.SOL_MINT, sig.row.token, String(lamports));
+  const q = await checks.jupiterQuote(checks.SOL_MINT, sig.row.token, String(lamports), 1);
   if (!q.outAmount) return; // no quote right now; it will be tried again next round
+  // Things may have changed while we waited for the quote (emergency stop, loss limit, internet down).
+  if (buyBlockReason(v) || v.positions.length >= s.maxOpenTrades || sizeUsd > v.cash) return;
   const slip = s.costs.extraSlippagePercent / 100;
   const raw = (BigInt(q.outAmount) * BigInt(Math.round((1 - slip) * 1e6))) / 1_000_000n;
   if (raw <= 0n) return;
@@ -203,6 +218,8 @@ async function paperSell(v, key, pos, fraction, reason, s, solUsd) {
     return false;
   }
   pos.sellProblemNoted = false;
+  const note = blindNote(pos);
+  if (note) reason = `${reason} ${note}`;
   const gross = (Number(q.outAmount) / 1e9) * solUsd;
   const slip = s.costs.extraSlippagePercent / 100;
   const rt = checks.roundTripLossPct(pos.token) || 0;
@@ -285,6 +302,101 @@ async function checkExits(v, key, s, solUsd) {
     }
   }
 }
+
+// ---------------- poor internet: being "blind" ----------------
+// While the internet is down (or the bot was not running), open trades can't be watched.
+// Each open trade remembers that, and a sell soon after gets a note in its reason.
+function markBlind(kind, from, to) {
+  for (const v of Object.values(state.versions)) {
+    for (const pos of v.positions) {
+      if (!pos.blind || pos.blind.to) pos.blind = { kind, from, to: to || null };
+      else if (to) pos.blind.to = to;
+    }
+  }
+}
+function blindNote(pos) {
+  const b = pos.blind;
+  if (!b || !b.to) return '';
+  if (Date.now() - b.to > BLIND_NOTE_MS) { delete pos.blind; return ''; }
+  const what = b.kind === 'bot-off' ? 'the bot was not running' : 'the bot was offline (no internet)';
+  return `Note: ${what} from ${net.stamp(b.from)} to ${net.stamp(b.to)} (${net.duration(b.to - b.from)}), so it could not watch this trade then; this sell uses the real price after it came back.`;
+}
+
+// Why buying is not allowed right now because of the connection (or null if it is).
+function connectionBuyBlock() {
+  if (net.isOffline()) return 'the internet is down';
+  const r = engine.reconnect;
+  if (!r) return null;
+  const now = Date.now();
+  const allFresh = checks.solPriceAt() > r.at
+    && engine.listAt > r.at
+    && Object.values(state.versions).every((v) => v.positions.every((pos) => {
+      const p = prices[pos.token];
+      return p && p.at > r.at;
+    }));
+  if (now >= r.until && allFresh) {
+    engine.reconnect = null;
+    net.log('Buying allowed again: 5 minutes have passed since the internet came back and all prices are fresh.');
+    for (const [key, v] of Object.entries(state.versions)) {
+      logEvent(v, key, { type: 'INFO', reason: 'Buying allowed again: 5 minutes have passed since the internet came back, and every open trade, the SOL price and the token list have fresh data.' });
+    }
+    return null;
+  }
+  const waits = [];
+  if (now < r.until) waits.push(`until ${net.stamp(r.until)} (5 minutes after the internet came back)`);
+  if (!allFresh) waits.push('until fresh prices arrive for everything');
+  return `the internet just came back: no buys ${waits.join(' and ')}`;
+}
+
+// Every reason a version may not buy right now, or null if it may.
+function buyBlockReason(v) {
+  if (state.emergencyStop) return 'emergency stop';
+  if (v.status !== 'running') return 'shut down';
+  if (v.dailyStopped) return 'daily loss limit';
+  return connectionBuyBlock();
+}
+
+net.onConnectionChange((kind, info) => {
+  if (!state) return;
+  if (kind === 'offline') {
+    markBlind('internet', info.since, null);
+    for (const [key, v] of Object.entries(state.versions)) {
+      logEvent(v, key, { type: 'INFO', reason: `OFFLINE: the internet looks down since ${net.stamp(info.since)}. No buys. Open trades are not sold at old prices; their stop-loss and selling rules run again at the real price as soon as the internet is back.` });
+    }
+  } else {
+    const now = Date.now();
+    markBlind('internet', info.start, info.end);
+    engine.reconnect = { at: now, until: now + BUY_BLOCK_AFTER_RECONNECT_MS };
+    for (const [key, v] of Object.entries(state.versions)) {
+      logEvent(v, key, { type: 'INFO', reason: `Internet is back. It was down from ${net.stamp(info.start)} to ${net.stamp(info.end)} (${net.duration(info.end - info.start)}). Open trades are re-priced first and their normal stop-loss and selling rules apply at the real price. No new buys until ${net.stamp(engine.reconnect.until)} and until fresh prices are back for everything.` });
+    }
+  }
+  save();
+});
+
+// Low data mode: scam checks are only run on tokens that could become a buy soon,
+// i.e. that roughly (with a wide margin) meet at least one version's buy rule.
+function possibleBuy(row) {
+  const s = paperSettings();
+  const ratio = row.buys1h / Math.max(1, row.sells1h);
+  const mcap = marketCapOf(row);
+  return Object.keys(s.versions).some((key) => {
+    const e = entryFor(s, key);
+    if (e.requireGraduatedFromPumpFun) {
+      const g = checks.pumpFunGraduation(row);
+      if (!g.graduated && g.why !== 'no launch info from Jupiter yet') return false;
+    }
+    return row.change1h != null
+      && (row.volume1h || 0) >= (e.minVolume1hUsd || 0) * 0.5
+      && (e.minLiquidityUsd == null || (row.liquidityUsd || 0) >= e.minLiquidityUsd * 0.5)
+      && ratio >= Math.min(1, e.minBuySellRatio || 0)
+      && (e.minChange1hPercent == null || row.change1h >= e.minChange1hPercent * 0.5)
+      && (e.maxChange1hPercent == null || row.change1h <= e.maxChange1hPercent * 1.5 + 10)
+      && (e.minMarketCapUsd == null || mcap >= e.minMarketCapUsd * 0.5)
+      && (e.maxMarketCapUsd == null || mcap <= e.maxMarketCapUsd * 1.5);
+  });
+}
+checks.setInterestFilter(possibleBuy);
 
 // ---------------- safety rules ----------------
 // True when every open trade has a real, recent price (or a real "no buyer" answer).
@@ -382,11 +494,11 @@ function sizeFor(sig, s) {
 }
 
 async function tryBuys(v, key, signals, s, solUsd) {
-  if (state.emergencyStop || v.status !== 'running' || v.dailyStopped) return;
+  if (buyBlockReason(v)) return;
   const cooldownMs = (entryFor(s, key).rebuyCooldownMinutes || 0) * 60_000;
   for (const sig of signals) {
     if (v.positions.length >= s.maxOpenTrades) return;
-    if (state.emergencyStop) return; // the owner may press the button while we wait for a quote
+    if (buyBlockReason(v)) return; // the owner may press the button (or the internet drop) while we wait for a quote
     const token = sig.row.token;
     if (v.positions.some((p) => p.token === token)) continue;
     if (v.lastSold[token] && Date.now() - v.lastSold[token] < cooldownMs) continue;
@@ -395,28 +507,59 @@ async function tryBuys(v, key, signals, s, solUsd) {
   }
 }
 
-// ---------------- the main loop ----------------
-async function tick() {
-  const s = paperSettings();
+// ---------------- the main loops ----------------
+// Two loops, so a slow token list can never delay the price checks of open trades:
+//  - the PRICE loop re-prices open trades and applies the selling and safety rules (top priority);
+//  - the SCAN loop loads the token list, finds buy signals and buys.
+// They change the pretend wallets only while holding this lock, one at a time.
+let lockChain = Promise.resolve();
+function withLock(fn) {
+  const run = lockChain.then(fn, fn);
+  lockChain = run.catch(() => {});
+  return run;
+}
+
+// Never buy from a token list older than this (e.g. a saved copy kept during an internet problem).
+const LIST_MAX_AGE_MS = 3 * 60_000;
+
+function ensureVersions(s) {
   for (const key of Object.keys(s.versions)) {
     if (!state.versions[key]) state.versions[key] = freshVersion(s.startingWalletUsd);
   }
+}
+
+async function priceTick() {
+  const s = paperSettings();
+  ensureVersions(s);
+  const warnings = [];
+
+  // Internet down: nothing can be priced, so nothing is bought or sold. No requests are sent.
+  if (net.isOffline()) {
+    const c = net.connection();
+    warnings.push(`OFFLINE since ${c.offlineSince}: the internet looks down. Paper trading is PAUSED: no buys, and open trades are not sold at old prices.`
+      + ' The bot tests the connection every 30 seconds. When it is back, open trades are re-priced first and their stop-loss and selling rules apply at the real price.');
+    engine.paused = true; // the note in each version's history already says why
+    engine.warnings = warnings;
+    return;
+  }
+
   const sol = await checks.getSolPrice();
   const solUsd = sol.usd;
   engine.solUsd = solUsd;
   engine.solUsdAt = sol.at ? net.stamp(sol.at) : null;
   const solOk = solFresh();
-  const warnings = [];
 
-  // 1) Re-price what we hold, then apply each version's selling rules and the safety rules.
-  //    Without an up-to-date SOL price: do nothing at all (no buys, no sells) and show a warning.
+  // Re-price what we hold, then apply each version's selling rules and the safety rules.
+  // Without an up-to-date SOL price: do nothing at all (no buys, no sells) and show a warning.
   if (solOk) {
-    await updatePrices(solUsd);
-    for (const [key, v] of Object.entries(state.versions)) {
-      if (!s.versions[key]) continue;
-      if (v.status === 'running') await checkExits(v, key, s, solUsd);
-      await checkRisk(v, key, s, solUsd);
-    }
+    await withLock(async () => {
+      await updatePrices(solUsd);
+      for (const [key, v] of Object.entries(state.versions)) {
+        if (!s.versions[key]) continue;
+        if (v.status === 'running') await checkExits(v, key, s, solUsd);
+        await checkRisk(v, key, s, solUsd);
+      }
+    });
     warnings.push(...stalePriceWarnings());
   } else {
     warnings.push((sol.at ? `No up-to-date SOL price since ${net.stamp(sol.at)}.` : 'No SOL price yet.')
@@ -424,12 +567,22 @@ async function tick() {
       + ' Open trades are not sold at a guessed price; their stop-loss and targets resume as soon as prices return.');
   }
   setPaused(!solOk, warnings[0]);
+  const block = connectionBuyBlock();
+  if (block) warnings.push(`No new buys: ${block}. Open trades keep their stop-loss and selling rules.`);
   engine.warnings = warnings;
+}
 
-  // 2) Look for new buy signals. A, B and C share one buy rule; D has its own.
+async function scanTick() {
+  const s = paperSettings();
+  ensureVersions(s);
+  if (net.isOffline()) return;
+
+  // Look for new buy signals. A, B and C share one buy rule; D has its own.
   const lists = await Promise.allSettled([feed.getPools('new'), feed.getPools('trending')]);
-  const rows = lists.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value.rows);
+  const got = lists.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  const rows = got.flatMap((d) => d.rows);
   if (!rows.length) throw new Error('could not load the token list from GeckoTerminal');
+  engine.listAt = Math.min(...got.map((d) => d.page1At || 0));
   checks.track(rows); // keeps the scam checks running even when the website is closed
   engine.watched = new Set(rows.map((r) => r.token)).size;
   const safe = safeRows(rows);
@@ -446,10 +599,13 @@ async function tick() {
     byRule.get(e).group.versions.push(key);
   }
   engine.signalGroups = groups;
-  if (!solFresh()) return; // the SOL price may have gone stale while we were busy
-  for (const [key, v] of Object.entries(state.versions)) {
-    if (s.versions[key]) await tryBuys(v, key, byRule.get(entryFor(s, key)), s, solUsd);
-  }
+  if (Date.now() - engine.listAt > LIST_MAX_AGE_MS) return; // only an old saved copy of the list: don't buy from it
+  await withLock(async () => {
+    if (!solFresh() || net.isOffline()) return; // the SOL price may have gone stale while we were busy
+    for (const [key, v] of Object.entries(state.versions)) {
+      if (s.versions[key]) await tryBuys(v, key, byRule.get(entryFor(s, key)), s, engine.solUsd);
+    }
+  });
 }
 
 // Open trades whose own price couldn't be updated: they wait (no selling at an old price).
@@ -480,18 +636,19 @@ function setPaused(on, why) {
   }
 }
 
-async function loop() {
+async function runLoop(name, fn) {
   for (;;) {
     try {
-      await tick();
-      engine.lastError = null;
-      engine.lastErrorAt = null;
+      await fn();
+      loopErrors[name] = null;
     } catch (err) {
       // Only print it when the problem changes, so a long outage doesn't flood the window.
-      if (engine.lastError !== err.message) net.log('Paper trading problem (will retry):', err.message);
-      engine.lastError = err.message;
-      engine.lastErrorAt = net.stamp();
+      if (!loopErrors[name] || loopErrors[name].msg !== err.message) net.log('Paper trading problem (will retry):', err.message);
+      loopErrors[name] = { msg: err.message, at: net.stamp() };
     }
+    const e = loopErrors.price || loopErrors.scan;
+    engine.lastError = e ? e.msg : null;
+    engine.lastErrorAt = e ? e.at : null;
     engine.lastTickAt = new Date().toISOString();
     try { save(); } catch (err) { net.log('Could not save paper trades:', err.message); }
     let wait = 10;
@@ -502,7 +659,19 @@ async function loop() {
 
 function start() {
   load();
-  loop();
+  // After a power cut / crash / restart: note in each history that the bot was not running,
+  // and add the same note to the first sells of the trades that were open during that time.
+  const off = net.getBotOffInfo();
+  if (off) {
+    markBlind('bot-off', off.start, off.end);
+    for (const [key, v] of Object.entries(state.versions)) {
+      if (!v.positions.length) continue;
+      logEvent(v, key, { type: 'INFO', reason: `The bot was not running from ${net.stamp(off.start)} to ${net.stamp(off.end)} (${net.duration(off.end - off.start)}), e.g. a power cut or restart. Open trades are re-priced now; their stop-loss and selling rules apply at the real price.` });
+    }
+    save();
+  }
+  runLoop('price', priceTick);
+  runLoop('scan', scanTick);
 }
 
 // ---------------- for the website ----------------
@@ -529,6 +698,8 @@ function summary() {
     if (v.status === 'shutdown') status = 'SHUT DOWN';
     else if (state.emergencyStop) status = 'Emergency stop: no buying';
     else if (v.dailyStopped) status = 'Daily loss limit hit: no buying until tomorrow';
+    else if (net.isOffline()) status = 'OFFLINE: no buying';
+    else if (engine.reconnect) status = 'Internet just came back: no buying yet';
     else if (v.positions.length >= s.maxOpenTrades) status = `Full (${s.maxOpenTrades} open trades)`;
     return {
       key, name: s.versions[key].name, status, shutdown: v.status === 'shutdown', shutdownReason: v.shutdownReason,
@@ -540,8 +711,13 @@ function summary() {
       dayStartEquity: v.dayStartEquity, events: v.events.slice(-300).reverse(),
     };
   });
+  const price = Number((checks.getSettings().network || {}).hotspotPricePerGb);
   return {
-    emergencyStop: state.emergencyStop, engine, versions,
+    emergencyStop: state.emergencyStop, versions,
+    engine: { ...engine, reconnect: engine.reconnect ? { at: net.stamp(engine.reconnect.at), until: net.stamp(engine.reconnect.until) } : null },
+    connection: net.connection(),
+    dataUsage: { ...net.dataUsage(), pricePerGb: Number.isFinite(price) && price > 0 ? price : null },
+    offlinePeriods: net.offlinePeriods(),
     rules: { stopLossPercent: s.stopLossPercent, maxOpenTrades: s.maxOpenTrades, dailyLossStopPercent: s.dailyLossStopPercent, totalLossShutdownPercent: s.totalLossShutdownPercent, entry: s.entry,
       own: Object.fromEntries(Object.entries(s.versions).filter(([, p]) => p.entry).map(([k, p]) => [k, { entry: p.entry, stopLossPercent: stopLossFor(s, p), targets: p.targets || [], trailingDropPercent: p.trailingDropPercent }])) },
   };
@@ -573,4 +749,6 @@ function restartVersion(key) {
   return true;
 }
 
-module.exports = { start, summary, setEmergencyStop, restartVersion };
+const saveNow = () => { if (state) save(); };
+
+module.exports = { start, summary, setEmergencyStop, restartVersion, saveNow };

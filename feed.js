@@ -11,6 +11,18 @@ const inFlight = {}; // view -> promise (so two callers at once share one fetch)
 
 const net = require('./net');
 
+// How long a page is reused before asking again. Low data mode (settings.js -> network)
+// asks much less often.
+function cacheTimes() {
+  const c = net.cfg();
+  if (!c.lowDataMode) return { first: CACHE_MS, more: PAGE_2_3_CACHE_MS };
+  const l = c.lowData;
+  return {
+    first: Math.max(20, Number(l.tokenListSeconds) || 60) * 1000,
+    more: Math.max(1.5, Number(l.morePagesMinutes) || 10) * 60_000,
+  };
+}
+
 // Retries (with waits) on connection drops, "too busy" (429) and server errors are
 // handled by net.js. Only 2 retries here: if GeckoTerminal is busy, the last good
 // copy of the page is used instead (see fetchPools).
@@ -61,25 +73,37 @@ async function fetchPools(view) {
   // If a page is refused, its last good copy is used instead.
   const results = [];
   let lastErr = null;
+  let page1At = null; // when page 1 (the newest tokens) was really fetched
+  const times = cacheTimes();
   for (const pg of [1, 2, 3]) {
     const key = `${view}:${pg}`;
     const saved = pageCache[key];
-    const maxAge = pg === 1 ? CACHE_MS : PAGE_2_3_CACHE_MS;
-    if (saved && Date.now() - saved.time < maxAge) { results.push(saved.json); continue; }
-    try {
-      const json = await getJson(`${API}/${kind}?page=${pg}&include=base_token,dex`);
-      pageCache[key] = { time: Date.now(), json };
-      results.push(json);
-      await new Promise((r) => setTimeout(r, 1200));
-    } catch (err) {
-      lastErr = err;
-      if (saved) results.push(saved.json);
+    const maxAge = pg === 1 ? times.first : times.more;
+    let got = null;
+    if (saved && Date.now() - saved.time < maxAge) {
+      got = saved;
+    } else if (!net.isOffline()) {
+      try {
+        const json = await getJson(`${API}/${kind}?page=${pg}&include=base_token,dex`);
+        got = pageCache[key] = { time: Date.now(), json };
+        await new Promise((r) => setTimeout(r, 1200));
+      } catch (err) {
+        lastErr = err;
+      }
+    } else {
+      lastErr = new Error('the internet is down (offline mode)');
+    }
+    if (!got && saved) got = saved; // use the last good copy instead
+    if (got) {
+      results.push(got.json);
+      if (pg === 1) page1At = got.time;
     }
   }
   if (!results.length) throw lastErr;
   const seen = new Set();
   const rows = results.flatMap(simplify).filter((r) => !seen.has(r.pool) && seen.add(r.pool));
-  const data = { updatedAt: new Date().toISOString(), rows };
+  // updatedAt = when page 1 was really fetched (an old saved copy shows its own, older time).
+  const data = { updatedAt: new Date(page1At || Date.now()).toISOString(), page1At, rows };
   cache[view] = { time: Date.now(), data };
   return data;
 }
