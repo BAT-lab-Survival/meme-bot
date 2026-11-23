@@ -27,6 +27,7 @@ checks.jupiterQuote = async (inMint, outMint, amount) => {
   if (noBuyer.has(inMint)) return { noRoute: true };
   return { outAmount: String(Math.floor((Number(amount) / 1000) * (factor[inMint] ?? 1))) };
 };
+checks.sellQuote = async (mint, amount) => ({ ...(await checks.jupiterQuote(mint, checks.SOL_MINT, amount)), source: 'jupiter' });
 const setPrice = (token, f) => {
   factor[token] = f;
   T.prices[token] = noBuyer.has(token) ? { usdPerRaw: null, noRoute: true, at: Date.now() } : { usdPerRaw: (f / 1000 / 1e9) * SOL_USD, at: Date.now() };

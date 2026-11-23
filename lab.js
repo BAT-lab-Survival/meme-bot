@@ -37,9 +37,7 @@ const nextSlot = (now, c) => { const d = new Date(lastSlot(now, c)); d.setDate(d
 function saveState() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = STATE_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 1));
-    try { fs.renameSync(tmp, STATE_FILE); } catch { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 1)); }
+    require('./safe-file').writeJsonAtomic(STATE_FILE, state); // crash-proof, with yesterday's spare copy
   } catch (e) { net.log('Lab: could not save data/lab-state.json:', e.message); }
 }
 
@@ -84,7 +82,10 @@ function run(trigger) {
   return { ok: true };
 }
 
+let lastTickAt = null;
+let interval = null;
 function tick() {
+  lastTickAt = Date.now();
   const c = cfg();
   if (!c.enabled || job) return;
   const slot = lastSlot(Date.now(), c);
@@ -96,12 +97,13 @@ function tick() {
 }
 
 function start() {
-  try { state = { ...state, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) }; } catch {
+  const saved = require('./safe-file').readJsonSafe(STATE_FILE).data; // damaged: yesterday's spare copy
+  try { if (!saved) throw new Error('none'); state = { ...state, ...saved }; } catch {
     // First time: don't run right away; the first run is at the next planned time.
     state.lastSlot = lastSlot(Date.now(), cfg());
     saveState();
   }
-  setTimeout(() => { tick(); setInterval(tick, 60_000).unref(); }, FIRST_CHECK_DELAY_MS).unref();
+  setTimeout(() => { tick(); interval = setInterval(tick, 60_000); interval.unref(); }, FIRST_CHECK_DELAY_MS).unref();
   process.on('exit', () => { if (job) try { job.child.kill(); } catch { /* gone */ } });
 }
 
@@ -127,4 +129,24 @@ function summary() {
 
 const runNow = () => run('button');
 
-module.exports = { start, summary, runNow, reportText, lastSlot, nextSlot };
+// ---------------- self-repair (called by the watchdog in system.js) ----------------
+function health() {
+  return { running: !!job, runningSince: job ? job.startedAt : null, maxRunMs: cfg().maxRunMinutes * 60_000, lastTickAt, timerStarted: !!interval };
+}
+// A run that is stuck past its time limit is stopped (it is tried again later); a stopped timer is restarted.
+function repair(what) {
+  if (what === 'job' && job) {
+    const j = job;
+    try { j.child.kill('SIGKILL'); } catch { /* gone */ }
+    // If the program doesn't even report that it stopped, forget it so a new run can start.
+    setTimeout(() => { if (job === j) { clearTimeout(j.timer); job = null; net.log('Lab: forgot a run that would not stop.'); } }, 30_000).unref();
+  }
+  if (what === 'timer') {
+    if (interval) clearInterval(interval);
+    interval = setInterval(tick, 60_000);
+    interval.unref();
+    tick();
+  }
+}
+
+module.exports = { start, summary, runNow, health, repair, reportText, lastSlot, nextSlot };

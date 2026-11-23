@@ -12,6 +12,7 @@ const paper = require('./paper');
 const recorder = require('./recorder');
 const lab = require('./lab');
 const backup = require('./backup');
+const system = require('./system');
 const net = require('./net');
 const auth = require('./auth');
 
@@ -81,7 +82,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/paper') {
-    sendJson(res, 200, { ...paper.summary(), recorder: recorder.summary(), lab: lab.summary(), backup: backup.summary() });
+    sendJson(res, 200, { ...paper.summary(), recorder: recorder.summary(), lab: lab.summary(), backup: backup.summary(), system: system.summary() });
     return;
   }
 
@@ -151,15 +152,27 @@ server.on('error', (err) => {
 // Started by keeper.js (automatic start / restart after a crash): stop when the keeper stops.
 if (process.send) process.on('disconnect', () => { stopNicely('the keeper stopped'); });
 
+// Never let one unexpected error stop the bot for good: note it, save, and restart cleanly.
+process.on('uncaughtException', (err) => {
+  try { system.event('crash', `Unexpected error: ${err && err.stack ? err.stack.split('\n').slice(0, 3).join(' | ') : err}`); } catch { /* keep going */ }
+  console.error('Unexpected error:', err);
+  stopNicely('an unexpected error (restarting cleanly)', 4);
+});
+process.on('unhandledRejection', (err) => {
+  try { system.event('other', `An unexpected error was caught and ignored: ${String(err && err.message || err).slice(0, 200)}`); } catch { /* keep going */ }
+});
+
 let stopping = false;
-function stopNicely(why) {
+function stopNicely(why, code = 0) {
   if (stopping) return;
   stopping = true;
   net.log(`Stopping (${why}). Saving everything first.`);
+  if (code !== 4) try { system.recordExit(`stopped on purpose: ${why}`, true); } catch { /* best effort */ }
+  else try { system.recordExit(why, true); } catch { /* best effort */ }
   try { net.flush(); } catch { /* best effort */ }
   try { paper.saveNow(); } catch { /* best effort */ }
   try { recorder.stop(); } catch { /* best effort */ }
-  process.exit(0);
+  process.exit(code); // 4 = "restart me" (the keeper / systemd starts it again within seconds)
 }
 process.on('SIGINT', () => stopNicely('Ctrl + C'));
 process.on('SIGTERM', () => stopNicely('asked to stop'));
@@ -174,6 +187,8 @@ server.listen(PORT, HOST, () => {
   recorder.start(); // data collection for the learning bot (never trades)
   lab.start();      // weekly learning run (separate low-priority program; pretend money only)
   backup.start();   // weekly backup to the private GitHub repository meme-bot-backups
+  // Self-repair: watchdog, disk guard, daily restart, restart diary (system.js).
+  system.start({ paper, recorder, lab, backup, checks }, { exit: (code, reason) => stopNicely(reason || 'planned restart', code) });
   console.log('');
   console.log('  Meme coin dashboard is running (paper trading: pretend money only).');
   console.log(`  Token list:      http://localhost:${PORT}`);

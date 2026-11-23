@@ -279,4 +279,17 @@ module.exports = {
     warnRepoMb: 900,            // show a warning on the page when a backup is bigger than this
     maxRunMinutes: 60,          // a backup taking longer than this is stopped (and tried again later)
   },
+
+  // ===================================================================
+  //  SYSTEM — self-repair for running alone for months (system.js, keeper.js).
+  //  Backup data sources switch on and off by themselves (no setting needed).
+  // ===================================================================
+  system: {
+    dailyRestart: true,         // restart the whole bot once a day (clears memory build-up; nothing is lost)
+    dailyRestartTime: '04:30',  // ...at this quiet time (server clock). Never during the Lab, a backup or an export.
+    maxMemoryMb: 700,           // restart earlier if the bot uses more memory than this
+    lowDiskGb: 2,               // below this much free disk: delete temp files, old logs, then the OLDEST Recorder days
+    priceLoopMaxMinutes: 3,     // trading's price loop must make progress within this time, or it is restarted
+    scanLoopMaxMinutes: 15,     // the token-list loop: same, with more time (slow internet)
+  },
 };

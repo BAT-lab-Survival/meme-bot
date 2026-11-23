@@ -27,6 +27,7 @@ const SOURCES = {
   jupiter: 'Jupiter (prices & sell tests)',
   jupiterTokens: 'Jupiter (token labels)',
   recorder: 'Jupiter (Recorder prices)',
+  dexscreener: 'DexScreener (backup prices)',
 };
 const HOST_SOURCE = {
   'api.geckoterminal.com': 'gecko',
@@ -34,8 +35,9 @@ const HOST_SOURCE = {
   'solana-rpc.publicnode.com': 'solana',
   'api.rugcheck.xyz': 'rugcheck',
   'lite-api.jup.ag': 'jupiter',
+  'api.dexscreener.com': 'dexscreener',
 };
-const RETRY_WAITS_MS = [2000, 5000, 10000]; // wait 2s, then 5s, then 10s before giving up
+const RETRY_WAITS_MS = process.env.BOT_FAST_RETRY ? [5, 5, 5] : [2000, 5000, 10000]; // wait 2s, then 5s, then 10s before giving up (tests: almost no wait)
 const DOWN_AFTER_MS = 3 * 60_000; // failing with no success for 3 minutes = DOWN
 const REPEAT_LOG_MS = 5 * 60_000;
 const QUIET_MS = 60_000; // don't print problems shorter than this
@@ -190,9 +192,7 @@ function readJson(file, fallback) {
 function writeJson(file, obj) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(obj));
-    try { fs.renameSync(tmp, file); } catch { fs.writeFileSync(file, JSON.stringify(obj)); }
+    require('./safe-file').writeAtomic(file, JSON.stringify(obj), { spare: file === PERIODS_FILE }); // crash-proof
   } catch (e) {
     log(`Could not save ${path.basename(file)}: ${e.message}`);
   }
@@ -289,7 +289,7 @@ async function probeLoop() {
 // ---------------- priority line ----------------
 // 0 = prices of open trades (they protect money), 1 = token list (and new buys), 2 = scam checks,
 // 3 = the Recorder (data collection only: always last, never needed for trading).
-const DEFAULT_PRIORITY = { jupiter: 2, gecko: 1, solana: 2, rugcheck: 2, jupiterTokens: 2, recorder: 3 };
+const DEFAULT_PRIORITY = { jupiter: 2, gecko: 1, solana: 2, rugcheck: 2, jupiterTokens: 2, recorder: 3, dexscreener: 0 };
 const line = { active: [0, 0, 0, 0], waiting: [], seq: 0 };
 const activeTotal = () => line.active[0] + line.active[1] + line.active[2] + line.active[3];
 // Good connection: up to 8 requests at once. Slow/shaky: 3 at once, and scam checks may use

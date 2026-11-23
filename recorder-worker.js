@@ -18,6 +18,7 @@ const ops = {
   cycle: ({ t, info }) => rdb.saveCycle(t, info),
   alive: ({ t }) => rdb.alive(t),
   stats: ({ t }) => rdb.stats(t),
+  trimOldestDay: ({ t }) => rdb.trimOldestDay(t, cfg),
   settings: ({ value }) => { cfg = value || {}; return true; },
   close: () => { rdb.close(); return true; },
 };

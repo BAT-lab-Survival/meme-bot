@@ -23,6 +23,9 @@ const feed = require('./feed');
 const net = require('./net');
 const labVersions = require('./lab-versions');
 const rules = require('./rules');
+const safeFile = require('./safe-file');
+const system = require('./system-events');
+const { AsyncLocalStorage } = require('async_hooks');
 
 const DATA_DIR = process.env.BOT_DATA_DIR || path.join(__dirname, 'data'); // tests use their own folder
 const STATE_FILE = path.join(DATA_DIR, 'paper-state.json');
@@ -155,30 +158,29 @@ function freshVersion(startUsd, tier) {
 
 function load() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (fs.existsSync(STATE_FILE)) {
-    try {
-      state = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-      net.log('Paper trading: loaded saved trades from data/paper-state.json');
-    } catch (err) {
-      const backup = STATE_FILE.replace('.json', `.broken-${Date.now()}.json`);
-      fs.renameSync(STATE_FILE, backup);
-      net.log(`Paper trading: the saved file was damaged. Kept it as ${path.basename(backup)} and started fresh. (Every trade is also in data/trade-log.jsonl.)`);
-      state = null;
-    }
+  const r = safeFile.readJsonSafe(STATE_FILE); // damaged or missing: yesterday's spare copy is used
+  if (r.problem && fs.existsSync(STATE_FILE)) {
+    const broken = STATE_FILE.replace('.json', `.broken-${Date.now()}.json`);
+    try { fs.renameSync(STATE_FILE, broken); } catch { /* keep going */ }
+    net.log(`Paper trading: the saved file was damaged (kept as ${path.basename(broken)}). ${r.data ? "Using yesterday's spare copy." : 'Started fresh.'} (Every trade is also in data/trade-log.jsonl.)`);
   }
+  state = r.data && r.data.versions ? r.data : null;
+  if (state) net.log(`Paper trading: loaded saved trades from ${r.from === 'spare' ? "yesterday's spare copy (data/spares)" : 'data/paper-state.json'}`);
   if (!state) state = { createdAt: new Date().toISOString(), emergencyStop: false, versions: {} };
   ensureVersions(paperSettings());
   save();
 }
 
+// Crash-proof saving (safe-file.js): the file is always the complete old or the complete new
+// version, and yesterday's copy is kept in data/spares. Disk full: the old file stays as it was.
+let saveProblem = null;
 function save() {
-  const text = JSON.stringify(state, null, 1);
-  const tmp = STATE_FILE + '.tmp';
   try {
-    fs.writeFileSync(tmp, text);
-    fs.renameSync(tmp, STATE_FILE); // swap in the new file in one step, so a crash can't leave half a file
-  } catch {
-    fs.writeFileSync(STATE_FILE, text); // Windows sometimes blocks the swap (e.g. antivirus); write directly instead
+    safeFile.writeAtomic(STATE_FILE, JSON.stringify(state, null, 1));
+    if (saveProblem) { net.log('Paper trading: saving works again.'); saveProblem = null; }
+  } catch (e) {
+    if (!saveProblem) { net.log(`Paper trading: could not save (${e.message}). The last saved version is kept; it keeps trying.`); system.event('save', `Could not save the paper trades: ${e.message}. The last saved version is kept.`); }
+    saveProblem = e.message;
   }
 }
 
@@ -216,13 +218,16 @@ async function updatePrices(solUsd) {
     }
   }
   for (const t of Object.keys(prices)) if (!held[t]) delete prices[t];
+  await checks.prefetchBackupPrices(Object.keys(held)); // Jupiter down: one DexScreener request for many tokens
   for (const [token, amt] of Object.entries(held)) {
     if (amt <= 0n) continue;
     if (net.isOffline()) return; // keep the old prices (marked with their time); they are never sold at
-    const q = await checks.jupiterQuote(token, checks.SOL_MINT, amt.toString(), 0); // top priority
-    if (q.noRoute) prices[token] = { usdPerRaw: null, noRoute: true, at: Date.now() };
+    if (stale()) return;
+    // Jupiter quote, or (only while Jupiter is down) a DexScreener estimate. Top priority.
+    const q = await checks.sellQuote(token, amt.toString());
+    if (q.noRoute) prices[token] = { usdPerRaw: null, noRoute: true, at: Date.now(), src: q.source };
     else if (q.err) prices[token] = { ...(prices[token] || {}), err: q.err, errAt: Date.now() };
-    else prices[token] = { usdPerRaw: (Number(q.outAmount) / 1e9) * solUsd / Number(amt), at: Date.now() };
+    else prices[token] = { usdPerRaw: (Number(q.outAmount) / 1e9) * solUsd / Number(amt), at: Date.now(), src: q.source };
   }
 }
 
@@ -236,6 +241,7 @@ async function paperBuy(v, key, sig, sizePct, sizeReason, equity, s, solUsd) {
   const lamports = Math.floor((intoSwap / solUsd) * 1e9);
   const q = await checks.jupiterQuote(checks.SOL_MINT, sig.row.token, String(lamports), 1);
   if (!q.outAmount) return; // no quote right now; it will be tried again next round
+  if (stale()) return; // this loop was replaced by the watchdog while it waited: it must not trade
   // Things may have changed while we waited for the quote (emergency stop, loss limit, internet down).
   if (buyBlockReason(v, key, s) || v.positions.length >= maxOpenFor(s, key) || sizeUsd > v.cash) return;
   const slip = s.costs.extraSlippagePercent / 100;
@@ -264,7 +270,8 @@ async function paperSell(v, key, pos, fraction, reason, s, solUsd) {
   const amount = fraction >= 1 ? held : (held * BigInt(Math.round(fraction * 1e6))) / 1_000_000n;
   if (amount <= 0n) return false;
   if (!solFresh()) return false; // never "sell" at an out-of-date SOL price; try again when it is back
-  const q = await checks.jupiterQuote(pos.token, checks.SOL_MINT, amount.toString());
+  const q = await checks.sellQuote(pos.token, amount.toString()); // Jupiter, or the DexScreener backup while Jupiter is down
+  if (stale()) return false; // this loop was replaced by the watchdog while it waited: it must not trade
   if (!q.outAmount) {
     // Can't sell right now. Note it once, then keep trying every round.
     if (!pos.sellProblemNoted) {
@@ -277,6 +284,7 @@ async function paperSell(v, key, pos, fraction, reason, s, solUsd) {
   pos.sellProblemNoted = false;
   const note = blindNote(pos);
   if (note) reason = `${reason} ${note}`;
+  if (q.source === 'dexscreener') reason = `${reason} (Jupiter was not working, so this pretend sell used DexScreener's pool price as a backup, estimated with ${q.impactPct.toFixed(1)}% price movement and a 1% exchange fee.)`;
   const gross = (Number(q.outAmount) / 1e9) * solUsd;
   const slip = s.costs.extraSlippagePercent / 100;
   const rt = checks.roundTripLossPct(pos.token) || 0;
@@ -408,6 +416,7 @@ function connectionBuyBlock() {
 // Every reason a version may not buy right now, or null if it may.
 function buyBlockReason(v, key, s) {
   if (state.emergencyStop) return 'emergency stop';
+  if (checks.jupiterDown()) return 'Jupiter is not working (new buys need a real Jupiter quote; open trades use the backup prices)';
   if (isRetired(s, key)) return 'switched off';
   if (v.status === 'restarting') return 'restarting after a big loss';
   if (v.status !== 'running') return 'shut down';
@@ -758,12 +767,41 @@ function setPaused(on, why) {
   }
 }
 
-async function runLoop(name, fn) {
-  for (;;) {
+// ---------------- self-repair: the watchdog can restart the two loops ----------------
+// Each loop runs in a numbered "generation". If a loop freezes (waits forever for something),
+// the watchdog starts new loops with a new number and a fresh lock. If the old loop ever wakes
+// up, stale() tells it it was replaced, so it stops and never buys or sells.
+let loopEpoch = 0;
+const loopCtx = new AsyncLocalStorage();
+function stale() { const c = loopCtx.getStore(); return !!c && c.epoch !== loopEpoch; }
+const health = { priceDoneAt: null, scanDoneAt: null, priceStartedAt: null, scanStartedAt: null, restarts: 0, lastRestart: null };
+
+function restartLoops(why) {
+  loopEpoch++;
+  lockChain = Promise.resolve(); // the old loop may be stuck holding the lock
+  health.restarts++;
+  health.lastRestart = { at: Date.now(), why };
+  net.log(`Paper trading: restarting the trading loops (${why}).`);
+  const now = Date.now();
+  health.priceDoneAt = now; health.scanDoneAt = now; // give the new loops time to run
+  runLoop('price', priceTick, loopEpoch);
+  runLoop('scan', scanTick, loopEpoch);
+}
+
+// Wait until no trading step is in progress, then save (used before a planned restart).
+const quiesce = () => withLock(async () => { save(); });
+
+async function runLoop(name, fn, epoch = loopEpoch) {
+  while (epoch === loopEpoch) {
+    health[name + 'StartedAt'] = Date.now();
     try {
-      await fn();
+      await loopCtx.run({ epoch }, fn);
+      if (epoch !== loopEpoch) return; // replaced while it was running
       loopErrors[name] = null;
+      health[name + 'DoneAt'] = Date.now();
     } catch (err) {
+      if (epoch !== loopEpoch) return;
+      health[name + 'DoneAt'] = Date.now(); // a failed step still is progress (the loop is alive)
       // Only print it when the problem changes, so a long outage doesn't flood the window.
       if (!loopErrors[name] || loopErrors[name].msg !== err.message) net.log('Paper trading problem (will retry):', err.message);
       loopErrors[name] = { msg: err.message, at: net.stamp() };
@@ -794,6 +832,11 @@ function start() {
   }
   runLoop('price', priceTick);
   runLoop('scan', scanTick);
+}
+
+// For the watchdog (system.js).
+function loopHealth() {
+  return { ...health, epoch: loopEpoch, openTrades: state ? Object.values(state.versions).reduce((n, v) => n + v.positions.length, 0) : 0, saveProblem };
 }
 
 // ---------------- for the website ----------------
@@ -905,6 +948,6 @@ function restartVersion(key) {
 
 const saveNow = () => { if (state) save(); };
 
-module.exports = { start, summary, setEmergencyStop, restartVersion, saveNow, describePlan,
+module.exports = { start, summary, setEmergencyStop, restartVersion, saveNow, describePlan, restartLoops, loopHealth, quiesce,
   // for the tests only
-  _test: { load, paperSettings, checkRisk, checkExits, tryBuys, rulesId, buyBlockReason, prices, state: () => state, equityOf } };
+  _test: { stale, loopCtx, epoch: () => loopEpoch, load, paperSettings, checkRisk, checkExits, tryBuys, rulesId, buyBlockReason, prices, state: () => state, equityOf } };

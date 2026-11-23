@@ -28,6 +28,10 @@ const net = require('./net');
 const feed = require('./feed');
 const checks = require('./checks');
 const { normCfg, HARD_MAX_BYTES } = require('./recorder-db');
+const sources = require('./sources');
+// Backup for the Recorder's prices: DexScreener while Jupiter's price service is down (each price records its source).
+const B_REC = sources.breaker('recorder', 'Jupiter (Recorder prices)', 'DexScreener (Recorder prices)');
+const DEX_PER_REQUEST = 30;
 
 const DATA_DIR = process.env.BOT_DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'recorder.db');
@@ -145,6 +149,7 @@ async function follow(roundT, low, info, cond) {
   const due = await call('due', { t: nowSec(), lowData: low, roundT });
   info.due = due.total;
   const mints = due.mints.slice(0, maxReq * PER_REQUEST);
+  info.source = 'jupiter';
   const deadline = roundT * 1000 + c.snapshotMinutes * 60_000 - 20_000; // finish before the next round
   for (let i = 0; i < mints.length; i += PER_REQUEST) {
     if (i > 0) await net.sleep(gapMs);
@@ -153,16 +158,26 @@ async function follow(roundT, low, info, cond) {
     const qq = net.quality();
     if (qq === 'SHAKY' || qq === 'OFFLINE') { cond['follow-paused'] = 'Shaky internet: following coins paused so trading gets the whole connection.'; break; }
     const chunk = mints.slice(i, i + PER_REQUEST);
+    if (!sources.tryPrimary(B_REC)) { await followBackup(chunk, info); continue; } // Jupiter's price service is down
     const url = `${JUP_PRICE_URL}?ids=${chunk.join(',')}`;
     info.requests++;
     try {
       const r = await net.request('recorder', url, { headers: { accept: 'application/json' } }, { waits: [], priority: 3 });
       info.bytes += estimateBytes(r.text, url);
-      if (r.status !== 200 || !r.body || typeof r.body !== 'object') { info.note.push(`Jupiter answered ${r.status}.`); continue; }
+      if (r.status !== 200 || !r.body || typeof r.body !== 'object') {
+        info.note.push(`Jupiter answered ${r.status}.`);
+        if (r.status >= 500) sources.primaryFailed(B_REC, `Jupiter answered ${r.status}`);
+        continue;
+      }
+      sources.primaryOk(B_REC);
       const t = nowSec();
       const items = chunk.map((m) => { const p = r.body[m]; return { mint: m, t, price: p ? p.usdPrice : null, liq: p ? p.liquidity : null }; });
       info.priced += await call('prices', { items });
     } catch (e) {
+      if (!/429/.test(e.message) && !net.isOffline()) {
+        sources.primaryFailed(B_REC, e.message);
+        if (B_REC.mode === 'backup') { await followBackup(chunk, info); continue; }
+      }
       if (/429/.test(e.message)) {
         state.backOffUntil = Date.now() + BACK_OFF_MS;
         cond['follow-paused'] = 'Jupiter asked us to slow down: following paused for 10 minutes.';
@@ -173,6 +188,26 @@ async function follow(roundT, low, info, cond) {
     }
   }
   if (info.due > info.priced && !cond['follow-paused']) info.note.push(`${info.due - info.priced} followed coins wait for the next round (free request limit).`);
+}
+
+// Backup: DexScreener pool prices (30 coins per request). A coin DexScreener doesn't know gets
+// no price this round (not "no price" = dead): it is simply asked again next time.
+async function followBackup(chunk, info) {
+  info.source = 'dexscreener';
+  for (let j = 0; j < chunk.length; j += DEX_PER_REQUEST) {
+    const part = chunk.slice(j, j + DEX_PER_REQUEST);
+    info.requests++;
+    try {
+      const got = await sources.dexPrices(part, 3);
+      sources.usedBackup(B_REC);
+      const t = nowSec();
+      const items = part.filter((m) => got[m]).map((m) => ({ mint: m, t, price: got[m].priceUsd, liq: got[m].liqUsd, src: 'dexscreener' }));
+      if (items.length) info.priced += await call('prices', { items });
+    } catch (e) {
+      info.note.push(`The backup price source (DexScreener) failed too (${e.message}).`);
+      return;
+    }
+  }
 }
 
 // ---------------- one round ----------------
@@ -203,9 +238,11 @@ async function round(roundT) {
     }
   }
   await call('conditions', { t: nowSec(), conditions: cond });
+  if (info.source === 'dexscreener') info.note.push('Jupiter was down: prices came from DexScreener (backup).');
   info.note = info.note.join(' ') || null;
   await call('cycle', { t: roundT, info });
   state.lastRoundAt = net.stamp(roundT * 1000);
+  state.lastRoundDoneAt = Date.now();
   state.status = cond.off ? 'off' : Object.values(cond).some(Boolean) ? 'paused' : 'recording';
 }
 
@@ -217,20 +254,45 @@ function scheduleNext() {
   timer.unref();
 }
 
+let roundGen = 0;
 async function runRound() {
   if (stopped) return;
   if (!worker || state.running) { scheduleNext(); return; }
+  const gen = roundGen;
   state.running = true;
+  state.roundStartedAt = Date.now();
   try {
     await round(nowSec());
-    state.lastError = null;
+    if (gen === roundGen) state.lastError = null;
   } catch (e) {
-    problem(e.message);
+    if (gen === roundGen) problem(e.message);
   } finally {
-    state.running = false;
-    scheduleNext();
+    if (gen === roundGen) { state.running = false; scheduleNext(); } // replaced by restart(): the new one schedules itself
   }
 }
+
+// ---------------- self-repair (called by the watchdog in system.js) ----------------
+function health() {
+  return { running: state.running, roundStartedAt: state.roundStartedAt || null, lastRoundDoneAt: state.lastRoundDoneAt || null,
+    worker: !!worker, status: state.status, everyMs: normCfg(settings(), net.lowDataMode()).snapshotMinutes * 60_000, startedAt: state.startedAt || null };
+}
+// Restart the Recorder: a fresh database thread and a fresh round timer. Recorded data is kept.
+function restart(why) {
+  net.log(`Recorder: restarting it (${why}).`);
+  roundGen++;
+  state.running = false;
+  clearTimeout(timer);
+  const w = worker;
+  if (w) { worker = null; try { w.terminate(); } catch { /* gone */ } }
+  for (const p of pending.values()) { clearTimeout(p.to); p.reject(new Error('the Recorder was restarted')); }
+  pending.clear();
+  state.startedAt = Date.now();
+  boot();
+  timer = setTimeout(runRound, 30_000);
+  timer.unref();
+}
+// Disk almost full: delete the oldest day of Recorder data.
+const trimOldestDay = () => call('trimOldestDay', { t: nowSec() }, 10 * 60_000);
 
 async function refreshStats() {
   if (!worker) return;
@@ -250,6 +312,7 @@ async function boot() {
 // Called by server.js once this copy knows it is the only one running.
 function start() {
   stopped = false;
+  state.startedAt = Date.now();
   boot();
   // "Still alive" every minute (so a stopped bot shows up as a gap), page numbers every 30 seconds.
   setInterval(() => { if (worker) call('alive', { t: nowSec() }).catch(() => {}); }, 60_000).unref();
@@ -312,4 +375,4 @@ function summary() {
   };
 }
 
-module.exports = { start, stop, summary, startExport, DB_FILE, _test: { round, buildRows, call, boot, state } };
+module.exports = { start, stop, summary, startExport, DB_FILE, health, restart, trimOldestDay, exportRunning: () => exportJob.running, _test: { round, buildRows, call, boot, state } };

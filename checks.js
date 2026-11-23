@@ -102,6 +102,13 @@ const jupLimit = makeLimiter(750);
 
 // Retries with waits (2s, 5s, 10s) and data-health tracking live in net.js.
 // priority: 0 = open-trade prices, 1 = buys, 2 = scam checks (net.js serves them in that order on a bad connection).
+const sources = require('./sources');
+// Backup switches (see sources.js). RugCheck has no honest free backup: recent results are used instead.
+const B_PRICES = sources.breaker('prices', 'Jupiter (trade prices)', 'DexScreener (estimated trade prices)');
+const B_SOL = sources.breaker('sol', 'Jupiter (SOL price)', 'DexScreener (SOL price)');
+const B_RUG = sources.breaker('rugcheck', 'RugCheck (holders & locks)', 'recent RugCheck results (at most 6 hours old)');
+const RUGCHECK_MAX_AGE_MS = 6 * 3600_000; // older RugCheck results count as missing (= FAIL, no buy)
+let solSource = 'jupiter';
 const fetchJson = (source, url, options, limiter, priority) => net.request(source, url, options, { limiter, priority });
 const failText = (err) => (err && err.message) || 'unknown error';
 
@@ -274,11 +281,14 @@ async function holdersLoop() {
     await workerPause();
     const next = pickNext('holders', recheckMs(getSettings().recheck.holdersMinutes));
     if (!next) { await sleep(2000); continue; }
+    if (!sources.tryPrimary(B_RUG)) { sources.usedBackup(B_RUG); await sleep(5000); continue; } // RugCheck down: test it once a minute
     try {
       const { status, body } = await fetchJson('rugcheck', `${RUGCHECK_URL}/${next.mint}/report`, {}, rugLimit);
-      if (status === 200 && body) next.f.holders = { data: parseRugcheck(body), at: Date.now(), err: null };
+      sources.primaryOk(B_RUG); // it answered (a "not found" is a real answer too)
+      if (status === 200 && body) next.f.holders = { data: parseRugcheck(body), at: Date.now(), dataAt: Date.now(), err: null };
       else next.f.holders = { ...next.f.holders, at: Date.now(), err: `RugCheck answered ${status}` };
     } catch (e) {
+      sources.primaryFailed(B_RUG, failText(e));
       next.f.holders = { ...next.f.holders, at: Date.now(), err: `RugCheck: ${failText(e)}` };
     }
   }
@@ -286,19 +296,41 @@ async function holdersLoop() {
 
 // Sellable & market depth — Jupiter round trip: quote buying $X of the token with SOL,
 // then quote selling those exact tokens straight back. Needs no outside price, includes all fees.
+let solBusy = null;
 async function refreshSolPrice() {
   if (solUsd && Date.now() - solUsdAt < 60_000) return;
-  try {
-    // Priority 0: every price of an open trade depends on the SOL price.
-    const { status, body } = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${SOL_MINT}&outputMint=${USDC_MINT}&amount=1000000000&slippageBps=50`, {}, jupLimit, 0);
-    if (status === 200 && body && body.outAmount) {
-      solUsd = Number(body.outAmount) / 1e6;
-      solUsdAt = Date.now();
+  if (solBusy) return solBusy; // one fetch at a time
+  solBusy = (async () => {
+    if (sources.tryPrimary(B_SOL)) {
+      try {
+        // Priority 0: every price of an open trade depends on the SOL price.
+        const { status, body } = await fetchJson('jupiter', `${JUP_QUOTE_URL}?inputMint=${SOL_MINT}&outputMint=${USDC_MINT}&amount=1000000000&slippageBps=50`, {}, jupLimit, 0);
+        if (status === 200 && body && body.outAmount) {
+          solUsd = Number(body.outAmount) / 1e6;
+          solUsdAt = Date.now();
+          solSource = 'jupiter';
+          sources.primaryOk(B_SOL);
+          return;
+        }
+        sources.primaryFailed(B_SOL, `Jupiter answered ${status}`);
+      } catch (e) {
+        sources.primaryFailed(B_SOL, failText(e));
+      }
     }
-  } catch {
-    // Already reported (with date and time) by net.js. The old price is kept but marked
-    // with its time, so the paper trader can see it is out of date and pause.
-  }
+    if (B_SOL.mode !== 'backup') return; // not switched yet: the old price stays, marked with its time
+    try {
+      const p = await sources.dexSolPrice();
+      // Sanity check: a backup price far from the last real one is not trusted.
+      if (solUsd && Math.abs(p / solUsd - 1) > 0.3) throw new Error(`DexScreener SOL price ${p} is far from the last one (${solUsd})`);
+      solUsd = p;
+      solUsdAt = Date.now();
+      solSource = 'dexscreener';
+      sources.usedBackup(B_SOL);
+    } catch {
+      // Both down: the old price is kept but marked with its time, so the paper trader pauses.
+    }
+  })().finally(() => { solBusy = null; });
+  return solBusy;
 }
 
 const noRoute = (status, text) => status === 400 && /ROUTE|TRADABLE|NOT_FOUND/i.test(text);
@@ -321,6 +353,7 @@ async function quoteLoop() {
     await workerPause();
     const s = getSettings();
     await refreshSolPrice();
+    if (sources.onBackup('prices') && Date.now() < B_PRICES.nextProbeAt) { await sleep(5000); continue; } // Jupiter down
     let target = pickNext('quote', recheckMs(s.recheck.tradeTestMinutes));
     if (!target) {
       // Re-test if the test trade size in settings changed.
@@ -456,9 +489,20 @@ function checkSellable(f, s) {
   return PASS(`A test sell found a buyer (via Jupiter), with no sell blocks and a ${taxPct ? p1(taxPct) : '0%'} built-in tax. ${row.sells1h} sells happened in the last hour.`);
 }
 
-function checkHolders(f, s) {
+// RugCheck results are used for at most 6 hours after they were fetched (also while RugCheck is down).
+function rugData(f) {
   const h = f.holders.data;
-  if (!h) return noData(f.holders, 'the holder list from RugCheck');
+  if (!h) return null;
+  const at = f.holders.dataAt || f.holders.at;
+  return at && Date.now() - at <= RUGCHECK_MAX_AGE_MS ? h : null;
+}
+const rugMissing = (f, what) => (f.holders.data
+  ? FAIL(`The RugCheck results for this token are more than 6 hours old (RugCheck has not answered since ${net.stamp(f.holders.dataAt || f.holders.at)}). Old results are not trusted: no buy until RugCheck works again.`)
+  : noData(f.holders, what));
+
+function checkHolders(f, s) {
+  const h = rugData(f);
+  if (!h) return rugMissing(f, 'the holder list from RugCheck');
   if (!h.hasList) return FAIL('No holder list available, so we can\'t confirm the tokens are spread out.');
   const lim = s.holders;
   const who = h.wallets[0] && h.wallets[0].isCreator ? ' (that\'s the creator\'s wallet)' : '';
@@ -497,7 +541,7 @@ function checkDepth(f, s) {
     return FAIL(`Only ${money(liquidity)} in its trading pools (you need at least ${money(lim.minLiquidityUsd)}). Too thin to get out safely.`);
   }
   // Locked liquidity: could the pool's money be pulled out (a "rug pull")?
-  if (!f.holders.data) return noData(f.holders, 'pool lock info from RugCheck');
+  if (!rugData(f)) return rugMissing(f, 'pool lock info from RugCheck');
   const locked = lockedLiquidity(f);
   if (locked == null) return FAIL('Couldn\'t find any pool lock info, so we can\'t confirm the creator is unable to pull the money out.');
   const lockedShare = p1(Math.min(100, (locked / liquidity) * 100));
@@ -578,6 +622,54 @@ async function jupiterQuote(inputMint, outputMint, amount, priority = 0) {
   }
 }
 
+// Decimals of a token (needed to turn a DexScreener price into the value of our amount).
+const decimalsCache = new Map();
+async function decimalsOf(mint) {
+  const f = facts.get(mint);
+  const d = f && f.mint.data && f.mint.data.decimals;
+  if (Number.isInteger(d)) { decimalsCache.set(mint, d); return d; }
+  if (decimalsCache.has(mint)) return decimalsCache.get(mint);
+  const { status, body } = await fetchJson('solana', RPC_URLS, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getMultipleAccounts', params: [[mint], { encoding: 'jsonParsed' }] }),
+  }, rpcLimit, 0);
+  const acc = status === 200 && body && body.result && body.result.value[0];
+  const parsed = parseMintAccount(acc);
+  if (!Number.isInteger(parsed.decimals)) throw new Error("could not read the token's decimals");
+  decimalsCache.set(mint, parsed.decimals);
+  return parsed.decimals;
+}
+
+// "How much SOL would selling rawAmount of this token bring?" for open trades and sells.
+// Jupiter (a real quote) when it works; otherwise a DexScreener estimate (marked as such).
+// Returns { outAmount, source } | { noRoute: true, source } | { err }.
+async function sellQuote(mint, rawAmount) {
+  if (sources.tryPrimary(B_PRICES)) {
+    const q = await jupiterQuote(mint, SOL_MINT, String(rawAmount), 0);
+    if (!q.err) { sources.primaryOk(B_PRICES); return { ...q, source: 'jupiter' }; }
+    sources.primaryFailed(B_PRICES, q.err);
+    if (B_PRICES.mode !== 'backup') return q; // not switched yet
+  }
+  try {
+    if (!solUsd || Date.now() - solUsdAt > 2 * 60_000) return { err: 'no up-to-date SOL price for the backup estimate' };
+    const d = (await sources.dexPrices([mint]))[mint];
+    if (!d) return { err: 'Jupiter is down and DexScreener has no usable pool for this token' };
+    const decimals = await decimalsOf(mint);
+    const est = sources.estimateLamports(d, rawAmount, decimals, solUsd);
+    sources.usedBackup(B_PRICES);
+    return { outAmount: String(est.lamports), source: 'dexscreener', estimated: true, impactPct: est.impactPct };
+  } catch (e) {
+    return { err: `Jupiter is down and the backup failed too: ${failText(e)}` };
+  }
+}
+// Fetch backup prices for many tokens in one go (used while Jupiter is down).
+async function prefetchBackupPrices(mints) {
+  if (!sources.onBackup('prices') || !mints.length) return;
+  try { await sources.dexPrices(mints); } catch { /* each token then reports its own problem */ }
+}
+const jupiterDown = () => sources.onBackup('prices');
+const solPriceSource = () => solSource;
+
 // The SOL price and WHEN it was last fetched successfully (so callers can tell if it's out of date).
 async function getSolPrice() {
   await refreshSolPrice();
@@ -591,4 +683,5 @@ function roundTripLossPct(mint) {
   return f && f.quote.data && f.quote.data.routeFound ? f.quote.data.roundTripLossPct : null;
 }
 
-module.exports = { start, track, judge, nonMemeReason, getSettings, inspect, jupiterQuote, getSolPrice, solPriceAt, roundTripLossPct, pumpFunGraduation, setInterestFilter, SOL_MINT };
+module.exports = { start, track, judge, nonMemeReason, getSettings, inspect, jupiterQuote, getSolPrice, solPriceAt, roundTripLossPct, pumpFunGraduation, setInterestFilter, SOL_MINT,
+  sellQuote, prefetchBackupPrices, jupiterDown, solPriceSource, decimalsOf, _test: { facts, setSol: (usd, at) => { solUsd = usd; solUsdAt = at; } } };

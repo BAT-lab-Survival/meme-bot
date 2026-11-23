@@ -62,20 +62,15 @@ function read() {
     if (err.code === 'ENOENT') { cache = emptyFile(); cacheMtime = null; return cache; }
     // Damaged file: keep using the last good copy (if any) rather than losing versions.
     if (cache) return cache;
+    const spare = require('./safe-file').readJsonSafe(FILE).data; // or yesterday's spare copy
+    if (spare && Array.isArray(spare.versions)) { cache = { history: [], ...spare }; cacheMtime = null; return cache; }
     throw new Error(`data/lab-versions.json could not be read (${err.message})`);
   }
 }
 
 function write(data) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  const text = JSON.stringify(data, null, 1);
-  const tmp = FILE + '.tmp';
-  try {
-    fs.writeFileSync(tmp, text);
-    fs.renameSync(tmp, FILE); // one-step swap, so a crash can't leave half a file
-  } catch {
-    fs.writeFileSync(FILE, text);
-  }
+  require('./safe-file').writeAtomic(FILE, JSON.stringify(data, null, 1)); // crash-proof, with yesterday's spare copy
   cache = data;
   try { cacheMtime = fs.statSync(FILE).mtimeMs; } catch { cacheMtime = null; }
 }

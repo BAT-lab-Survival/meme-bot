@@ -101,6 +101,8 @@ class RecorderDb {
     db.exec('PRAGMA auto_vacuum = INCREMENTAL'); // only takes effect on a brand-new file: lets deleted space be given back
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
     db.exec(SCHEMA);
+    // Which source each follow-up price came from: empty = Jupiter, 1 = DexScreener (backup while Jupiter was down).
+    if (!db.prepare('PRAGMA table_info(prices)').all().some((c) => c.name === 'src')) db.exec('ALTER TABLE prices ADD COLUMN src INTEGER');
     this.textIds = new Map();
     this.coinIds = new Map();
     this.cached = {};
@@ -118,7 +120,7 @@ class RecorderDb {
       addSnap: q(`INSERT INTO snapshots (t, coin_id, pool_id, lists, price, mcap, fdv, liq, vol5m, vol1h, vol24h, buys5m, sells5m,
         buys1h, sells1h, chg5m, chg1h, age_min, graduated, overall, sellable, sellable_why, creator, creator_why, holders, holders_why, depth, depth_why)
         VALUES (${Array(28).fill('?').join(', ')})`),
-      addPrice: q('INSERT OR REPLACE INTO prices (coin_id, t, price, liq) VALUES (?, ?, ?, ?)'),
+      addPrice: q('INSERT OR REPLACE INTO prices (coin_id, t, price, liq, src) VALUES (?, ?, ?, ?, ?)'),
       priced: q('UPDATE coins SET last_priced = ? WHERE id = ?'),
       openGap: q('SELECT id FROM gaps WHERE kind = ? AND end IS NULL'),
       addGap: q('INSERT INTO gaps (kind, start, end, note) VALUES (?, ?, ?, ?)'),
@@ -240,7 +242,7 @@ class RecorderDb {
       for (const it of items) {
         const id = this.coinId(it.mint);
         if (!id) continue;
-        this.q.addPrice.run(id, it.t, numOrNull(it.price), numOrNull(it.liq));
+        this.q.addPrice.run(id, it.t, numOrNull(it.price), numOrNull(it.liq), it.src === 'dexscreener' ? 1 : null);
         this.q.priced.run(it.t, id);
         n++;
       }
@@ -336,12 +338,14 @@ class RecorderDb {
 
   // Delete data older than keepWeeks, and the oldest days if the file is near its size limit.
   // Small steps (limited time) so nothing is blocked for long.
-  cleanup(now, cfgRaw, maxMs = 500) {
+  // forceCutoff: delete everything older than this (used when the disk is almost full).
+  cleanup(now, cfgRaw, maxMs = 500, forceCutoff = null) {
     const c = normCfg(cfgRaw);
     const started = Date.now();
     let cutoff = now - c.keepWeeks * 7 * DAY;
     const sizeNow = this.usedBytes();
     let reason = 'older than ' + c.keepWeeks + ' weeks';
+    if (forceCutoff != null && forceCutoff > cutoff) { cutoff = forceCutoff; reason = 'disk almost full: oldest day deleted'; }
     if (sizeNow > c.maxBytes * 0.9) {
       const oldest = this.db.prepare('SELECT MIN(t) AS t FROM snapshots').get().t;
       if (oldest != null) { cutoff = Math.max(cutoff, Math.min(now - DAY, oldest + DAY)); reason = 'storage limit reached'; }
@@ -376,6 +380,19 @@ class RecorderDb {
       this.meta('last_cleanup', JSON.stringify({ at: now, deleted, reason }));
     }
     return { deleted, reason };
+  }
+
+  // Disk almost full: delete the OLDEST day of Recorder data (never the newest day). Returns what was deleted.
+  trimOldestDay(now, cfgRaw) {
+    const r = this.db.prepare('SELECT MIN(t) AS a, MAX(t) AS b FROM snapshots').get();
+    if (r.a == null || r.b - r.a < 2 * DAY) return { deleted: 0, days: r.a == null ? 0 : (r.b - r.a) / DAY, note: 'only the newest day is left' };
+    const cutoff = Math.min(r.a + DAY, now - DAY);
+    let total = 0;
+    for (let i = 0; i < 50; i++) { const x = this.cleanup(now, cfgRaw, 2000, cutoff); total += x.deleted; if (!x.deleted) break; }
+    this.db.exec('PRAGMA incremental_vacuum'); // give ALL freed space back to the disk
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    this.cached = {};
+    return { deleted: total, from: r.a, to: cutoff, bytes: this.usedBytes() };
   }
 
   usedBytes() { return fileSize(this.file) + fileSize(this.file + '-wal'); }

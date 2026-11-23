@@ -93,6 +93,15 @@
 </div>
 
 <div class="panel">
+  <h2>System <span id="sysStatus" class="status">loading</span></h2>
+  <p class="sub" style="margin:6px 0 0">Self-repair for running alone: backup data sources switch on and off by themselves, a watchdog restarts any part that freezes, the whole bot restarts once a day at a quiet time, and old Recorder data is deleted first if the disk gets full (never trades or reports).</p>
+  <div id="sysStats" class="stats"></div>
+  <div id="sysMore" class="sub" style="margin-top:8px">Loading…</div>
+  <h3>Problems and repairs in the last 7 days (newest first)</h3>
+  <div id="sysProblems" class="empty">Loading…</div>
+</div>
+
+<div class="panel">
   <h2>Backup <span id="bakStatus" class="status">loading</span></h2>
   <p class="sub" style="margin:6px 0 0">Every week, right after the Lab runs, the bot copies the Lab reports, the trade history of all versions, the paper-trading state and a compact Recorder export to your <b>separate private</b> GitHub repository <b>meme-bot-backups</b>. Passwords, keys and private.env are never backed up. If a backup fails, it tries again later by itself.</p>
   <div id="bakText" style="margin-top:8px">Loading…</div>
@@ -245,6 +254,35 @@ $('exportBtn').onclick = async () => {
   if (!d.ok) alert(d.error || 'That did not work.');
   load();
 };
+
+// ---- System panel ----
+function renderSystem(s) {
+  if (!s) return;
+  const backupSources = s.sources.filter((x) => x.mode === 'backup');
+  const badParts = s.watchdog.filter((w) => !w.ok);
+  const lowDisk = s.disk.freeBytes != null && s.disk.freeBytes < s.disk.lowLimitGb * 1024 ** 3;
+  const st = badParts.length || lowDisk ? ['bad', badParts.length ? 'repairing' : 'disk low'] : backupSources.length ? ['warn', 'using backup sources'] : ['ok', 'all OK'];
+  $('sysStatus').className = 'status ' + st[0];
+  $('sysStatus').textContent = st[1];
+  const gb = (b) => b == null ? '–' : (b / 1024 ** 3).toFixed(1) + ' GB';
+  $('sysStats').innerHTML = [
+    ['Running for', esc(s.uptime), `since ${esc(s.startedAt)}`],
+    ['Last restart', s.lastRestart ? esc(s.lastRestart.at) : '–', s.lastRestart ? esc(s.lastRestart.reason) + (s.lastRestart.offFor ? ` (off for ${esc(s.lastRestart.offFor)})` : '') : ''],
+    ['Free disk space', `<span class="${lowDisk ? 'down' : ''}">${gb(s.disk.freeBytes)}</span>`, `of ${gb(s.disk.totalBytes)} · cleans up below ${s.disk.lowLimitGb} GB`],
+    ['Memory used', `${s.memory.rssMb} MB`, `restarts above ${s.memory.limitMb} MB · computer: ${s.memory.systemFreeMb} of ${s.memory.systemTotalMb} MB free`],
+    ['Last backup', s.lastBackup ? esc(s.lastBackup) : '<span class="down">none yet</span>', 'see Backup below'],
+    ['Last Lab run', s.lastLab && s.lastLab.at ? esc(s.lastLab.at) : 'not yet', s.lastLab ? (s.lastLab.ok ? 'worked' : `<span class="down">problem: ${esc(s.lastLab.error || '')}</span>`) : 'see Lab below'],
+  ].map(([label, big, small]) => `<div class="stat"><span class="sub">${label}</span><b>${big}</b><span class="sub">${small}</span></div>`).join('');
+  $('sysMore').innerHTML = '<b>Data sources in use:</b> ' + s.sources.map((x) => `${esc(x.key === 'prices' ? 'trade prices' : x.key === 'sol' ? 'SOL price' : x.key === 'recorder' ? 'Recorder prices' : 'holders & locks')}: ${x.mode === 'backup' ? `<span style="color:var(--warn)">${esc(x.using)} (BACKUP since ${esc(x.since)})</span>` : esc(x.using)}`).join(' · ')
+    + `<br><b>Watchdog:</b> ${s.watchdog.length ? s.watchdog.map((w) => `${esc(w.part)}: ${w.ok ? 'OK' : `<span class="down">${esc(w.detail)}</span>`}`).join(' · ') : 'starting…'}`
+    + `<br>Restarts in the last 7 days: ${s.restarts7d} · next daily restart: ${esc(s.nextDailyRestart || 'off')} · ${s.underKeeper ? 'watched by the keeper (restarts it if it ever freezes completely)' : '<span style="color:var(--warn)">not started by the keeper: a complete freeze would not be repaired</span>'}`
+    + (s.disk.lastAction ? `<br>Last disk clean-up: ${esc(s.disk.lastAction)}` : '');
+  $('sysProblems').className = s.problems.length ? '' : 'empty';
+  $('sysProblems').innerHTML = s.problems.length ? `<div class="wrap history"><table>
+    <tr><th>Time</th><th>What</th><th>Details</th></tr>
+    ${s.problems.map((p) => `<tr><td class="sub">${esc(p.at)}</td><td>${esc(p.kind)}</td><td class="reason">${esc(p.text)}</td></tr>`).join('')}
+  </table></div>` : 'None. Everything worked.';
+}
 
 // ---- Backup panel ----
 function renderBackup(b) {
@@ -418,6 +456,7 @@ async function load() {
     try { renderRecorder(d.recorder); } catch (e) { $('recText').textContent = 'Could not show the recorder: ' + e.message; }
     try { renderLab(d.lab); } catch (e) { $('labText').textContent = 'Could not show the Lab: ' + e.message; }
     try { renderBackup(d.backup); } catch (e) { $('bakText').textContent = 'Could not show the backup: ' + e.message; }
+    try { renderSystem(d.system); } catch (e) { $('sysMore').textContent = 'Could not show the system status: ' + e.message; }
     document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {
       if (confirm(`Restart version ${b.dataset.restart}? It will start buying again with its current wallet, and shut down again if it loses ${r.totalLossShutdownPercent}% from here.`)) post('/api/paper/restart', { version: b.dataset.restart });
     });

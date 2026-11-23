@@ -22,9 +22,7 @@ function cfg() { try { return normBackup(checks.getSettings().backup); } catch {
 function saveState() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = STATE_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 1));
-    try { fs.renameSync(tmp, STATE_FILE); } catch { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 1)); }
+    require('./safe-file').writeJsonAtomic(STATE_FILE, state); // crash-proof, with yesterday's spare copy
   } catch (e) { net.log('Backup: could not save data/backup-state.json:', e.message); }
 }
 
@@ -83,7 +81,10 @@ function afterLab() {
   setTimeout(tick, 5000).unref();
 }
 
+let lastTickAt = null;
+let interval = null;
 function tick() {
+  lastTickAt = Date.now();
   const c = cfg();
   if (!c.enabled || job) return;
   const now = Date.now();
@@ -96,8 +97,9 @@ function tick() {
 }
 
 function start() {
-  try { state = { ...state, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) }; } catch { /* first time */ }
-  setTimeout(() => { tick(); setInterval(tick, 60_000).unref(); }, 4 * 60_000).unref();
+  const saved = require('./safe-file').readJsonSafe(STATE_FILE).data; // damaged: yesterday's spare copy
+  if (saved) state = { ...state, ...saved };
+  setTimeout(() => { tick(); interval = setInterval(tick, 60_000); interval.unref(); }, 4 * 60_000).unref();
   process.on('exit', () => { if (job) try { job.child.kill(); } catch { /* gone */ } });
 }
 
@@ -124,4 +126,24 @@ function summary() {
 
 const runNow = () => run('button');
 
-module.exports = { start, summary, runNow, afterLab };
+// ---------------- self-repair (called by the watchdog in system.js) ----------------
+function health() {
+  return { running: !!job, runningSince: job ? job.startedAt : null, maxRunMs: cfg().maxRunMinutes * 60_000, lastTickAt, timerStarted: !!interval };
+}
+// A run that is stuck past its time limit is stopped (it is tried again later); a stopped timer is restarted.
+function repair(what) {
+  if (what === 'job' && job) {
+    const j = job;
+    try { j.child.kill('SIGKILL'); } catch { /* gone */ }
+    // If the program doesn't even report that it stopped, forget it so a new run can start.
+    setTimeout(() => { if (job === j) { clearTimeout(j.timer); job = null; net.log('Backup: forgot a run that would not stop.'); } }, 30_000).unref();
+  }
+  if (what === 'timer') {
+    if (interval) clearInterval(interval);
+    interval = setInterval(tick, 60_000);
+    interval.unref();
+    tick();
+  }
+}
+
+module.exports = { start, summary, runNow, health, repair, afterLab };

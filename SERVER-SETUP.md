@@ -85,8 +85,10 @@ You should see "Password login is ON". Press **Ctrl + C** to stop it.
 
 ## 6. Keep it running after crashes and reboots
 
-This registers the bot as a system service: Ubuntu starts it at boot and restarts it
-10 seconds after any crash.
+This registers the bot as a system service: Ubuntu starts it at boot. It runs the
+**keeper** (`keeper.js`), which starts the bot, restarts it after a crash, and also restarts
+it if it ever freezes completely (no "I'm alive" signal for 3 minutes). systemd in turn restarts
+the keeper if needed. The bot also restarts itself once a day at 04:30 to clear memory build-up.
 
 ```
 sudo tee /etc/systemd/system/meme-bot.service > /dev/null <<'EOF'
@@ -98,9 +100,11 @@ Wants=network-online.target
 [Service]
 User=ubuntu
 WorkingDirectory=/home/ubuntu/meme-bot
-ExecStart=/usr/bin/node server.js
+ExecStart=/usr/bin/node keeper.js
 Restart=always
 RestartSec=10
+KillMode=mixed
+TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target
@@ -111,6 +115,18 @@ sudo systemctl status meme-bot
 ```
 
 It should say **active (running)** in green. Press **q** to leave that screen.
+
+**Keep the system's own logs small** (the bot's own logs are in `~/meme-bot/data/logs`: kept
+7 days, at most 100 MB, deleted automatically):
+
+```
+sudo mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nSystemMaxUse=100M\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
+sudo systemctl restart systemd-journald
+```
+
+**Already set up with the older version of this step?** Run the whole `sudo tee ...` block above
+again (it replaces the old one), then `sudo systemctl daemon-reload && sudo systemctl restart meme-bot`.
 
 ## 7. Open the website
 
@@ -201,12 +217,27 @@ step 1 (**Delete**).
 (top right) → **New repository** → Repository name `meme-bot-backups` → choose **Private** →
 leave "Add a README", ".gitignore" and "license" **off** → **Create repository**.
 
+## 9. Final check before you leave
+
+Run this on the server once everything is set up:
+
+```
+cd ~/meme-bot && npm run check-ready
+```
+
+It tests the programs, settings and safety rules, the password, disk space and memory, every data
+source and its backup, the clock, the GitHub backup sign-in, the automatic start, and it runs
+the self-repair simulations (a dead data source, frozen parts, a full disk). At the end it says
+**READY** or **NOT READY**, and for every FAIL line what to do. Fix the FAIL lines and run it
+again until it says READY. WARN lines are worth a look but don't stop the bot.
+
 ## Everyday commands (on the server)
 
 | What | Command |
 |---|---|
 | Is it running? | `sudo systemctl status meme-bot` |
-| See live messages | `journalctl -u meme-bot -f` (Ctrl + C to leave) |
+| See live messages | `tail -f ~/meme-bot/data/logs/bot-$(date +%F).log` (Ctrl + C to leave) |
+| Is everything ready to run alone? | `cd ~/meme-bot && npm run check-ready` (PASS/FAIL list, 3-5 minutes) |
 | Restart (e.g. after changing the password) | `sudo systemctl restart meme-bot` |
 | Stop it | `sudo systemctl stop meme-bot` |
 | Stop it from starting at boot | `sudo systemctl disable meme-bot` |
