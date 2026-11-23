@@ -78,6 +78,8 @@ function run(trigger) {
     job = null;
     saveState();
     net.log(ok ? `Lab: finished, report ${state.lastRun.report}.` : `Lab: problem: ${state.lastRun.error}. It will try again at the next weekly run.`);
+    // Weekly backup right after the weekly Lab run (also if the Lab had a problem: trades are still worth saving).
+    if (trigger === 'schedule') { try { require('./backup').afterLab(); } catch (e) { net.log('Backup: could not plan the weekly backup:', e.message); } }
   });
   return { ok: true };
 }

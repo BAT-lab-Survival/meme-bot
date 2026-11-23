@@ -26,7 +26,7 @@ function loadPrivateSettings() {
       out[t.slice(0, i).trim()] = t.slice(i + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
     }
   } catch { /* no file: that's fine */ }
-  for (const k of ['BOT_PASSWORD', 'HOST', 'PORT']) if (process.env[k]) out[k] = process.env[k];
+  for (const k of ['BOT_PASSWORD', 'HOST', 'PORT', 'BACKUP_GITHUB_TOKEN', 'BACKUP_REPO']) if (process.env[k]) out[k] = process.env[k];
   return out;
 }
 
@@ -148,4 +148,4 @@ async function handleLoginRoutes(req, res, pathname) {
   return true;
 }
 
-module.exports = { HOST, PORT, PASSWORD, IS_LOCAL_ONLY, PRIVATE_FILE, isLoggedIn, handleLoginRoutes };
+module.exports = { HOST, PORT, PASSWORD, IS_LOCAL_ONLY, PRIVATE_FILE, isLoggedIn, handleLoginRoutes, loadPrivateSettings };

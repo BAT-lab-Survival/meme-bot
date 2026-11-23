@@ -11,6 +11,7 @@ const feed = require('./feed');
 const paper = require('./paper');
 const recorder = require('./recorder');
 const lab = require('./lab');
+const backup = require('./backup');
 const net = require('./net');
 const auth = require('./auth');
 
@@ -80,7 +81,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/paper') {
-    sendJson(res, 200, { ...paper.summary(), recorder: recorder.summary(), lab: lab.summary() });
+    sendJson(res, 200, { ...paper.summary(), recorder: recorder.summary(), lab: lab.summary(), backup: backup.summary() });
     return;
   }
 
@@ -94,6 +95,13 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/lab/run') {
     if (req.headers['x-owner'] !== 'yes') { sendJson(res, 403, { error: 'Not allowed' }); return; }
     sendJson(res, 200, lab.runNow());
+    return;
+  }
+
+  // Backup: the owner's 'Back up now' button.
+  if (req.method === 'POST' && url.pathname === '/api/backup/run') {
+    if (req.headers['x-owner'] !== 'yes') { sendJson(res, 403, { error: 'Not allowed' }); return; }
+    sendJson(res, 200, backup.runNow());
     return;
   }
 
@@ -165,6 +173,7 @@ server.listen(PORT, HOST, () => {
   paper.start();
   recorder.start(); // data collection for the learning bot (never trades)
   lab.start();      // weekly learning run (separate low-priority program; pretend money only)
+  backup.start();   // weekly backup to the private GitHub repository meme-bot-backups
   console.log('');
   console.log('  Meme coin dashboard is running (paper trading: pretend money only).');
   console.log(`  Token list:      http://localhost:${PORT}`);

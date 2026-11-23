@@ -92,6 +92,13 @@
   <pre id="labReport" style="white-space:pre-wrap; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; max-height:520px; overflow-y:auto; font:12px/1.5 ui-monospace, Consolas, monospace; display:none"></pre>
 </div>
 
+<div class="panel">
+  <h2>Backup <span id="bakStatus" class="status">loading</span></h2>
+  <p class="sub" style="margin:6px 0 0">Every week, right after the Lab runs, the bot copies the Lab reports, the trade history of all versions, the paper-trading state and a compact Recorder export to your <b>separate private</b> GitHub repository <b>meme-bot-backups</b>. Passwords, keys and private.env are never backed up. If a backup fails, it tries again later by itself.</p>
+  <div id="bakText" style="margin-top:8px">Loading…</div>
+  <div style="margin-top:10px"><button id="bakBtn">Back up now</button> <span id="bakBtnText" class="sub"></span></div>
+</div>
+
 <div class="panel" id="labPanel" style="display:none">
   <h2>Switched-off versions &amp; Lab changes</h2>
   <div id="retiredList"></div>
@@ -236,6 +243,29 @@ $('exportBtn').onclick = async () => {
   const res = await fetch('/api/recorder/export', { method: 'POST', headers: { 'x-owner': 'yes' } });
   const d = await res.json().catch(() => ({}));
   if (!d.ok) alert(d.error || 'That did not work.');
+  load();
+};
+
+// ---- Backup panel ----
+function renderBackup(b) {
+  if (!b) return;
+  const la = b.lastAttempt, ls = b.lastSuccess;
+  const st = b.running ? ['warn', 'backing up now'] : !b.enabled ? ['bad', 'switched off'] : la && !la.ok ? ['bad', 'last try failed'] : ls ? ['ok', 'OK'] : ['warn', 'no backup yet'];
+  $('bakStatus').className = 'status ' + st[0];
+  $('bakStatus').textContent = st[1];
+  const rec = ls && ls.recorder ? (ls.recorder.mode === 'full' ? `all Recorder data (${ls.recorder.mb} MB)` : ls.recorder.mode === 'recent' ? `newest ${ls.recorder.days} days of Recorder data (${ls.recorder.mb} MB) + summary` : ls.recorder.mode === 'none' ? 'no Recorder data yet' : 'Recorder summary only') : '';
+  $('bakText').innerHTML = `<b>Last successful backup: ${ls ? esc(b.lastSuccessAt) : '<span class="down">none yet</span>'}</b>`
+    + (ls ? `<div class="sub">${ls.files} files (${ls.mainMb} MB) + ${esc(rec)}, signed in with ${esc(ls.signIn)}, took ${ls.seconds} s.${ls.warning ? ` <span style="color:var(--warn)">${esc(ls.warning)}</span>` : ''}</div>` : '')
+    + `<div class="sub">Where: ${b.repoUrl ? `<a href="${esc(b.repoUrl)}" target="_blank" rel="noopener">${esc(b.repo)}</a> (private)` : `<span class="down">${esc(b.repoProblem || 'not set up')}</span>`} · sign-in: ${esc(b.signIn)}</div>`
+    + (b.running ? `<div class="sub"><b>Backing up since ${esc(b.runningSince)}</b> — this can take a few minutes.</div>` : '')
+    + (la && !la.ok ? `<div class="down" style="margin-top:4px">Last try ${esc(la.at)} did not work: ${esc(la.error)}</div>` : '')
+    + (b.pending && b.nextTryAt && !b.running ? `<div class="sub">It will try again by itself at ${esc(b.nextTryAt)}${b.failures > 1 ? ` (${b.failures} tries so far)` : ''}.</div>` : '');
+  $('bakBtn').disabled = b.running;
+}
+$('bakBtn').onclick = async () => {
+  const res = await fetch('/api/backup/run', { method: 'POST', headers: { 'x-owner': 'yes' } });
+  const d = await res.json().catch(() => ({}));
+  $('bakBtnText').textContent = d.ok ? 'Started. This can take a few minutes; the result appears above.' : (d.error || 'That did not work.');
   load();
 };
 
@@ -387,6 +417,7 @@ async function load() {
     renderNet(d.connection, d.dataUsage, d.offlinePeriods || []);
     try { renderRecorder(d.recorder); } catch (e) { $('recText').textContent = 'Could not show the recorder: ' + e.message; }
     try { renderLab(d.lab); } catch (e) { $('labText').textContent = 'Could not show the Lab: ' + e.message; }
+    try { renderBackup(d.backup); } catch (e) { $('bakText').textContent = 'Could not show the backup: ' + e.message; }
     document.querySelectorAll('[data-restart]').forEach((b) => b.onclick = () => {
       if (confirm(`Restart version ${b.dataset.restart}? It will start buying again with its current wallet, and shut down again if it loses ${r.totalLossShutdownPercent}% from here.`)) post('/api/paper/restart', { version: b.dataset.restart });
     });

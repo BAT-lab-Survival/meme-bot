@@ -20,7 +20,7 @@ Everything is paper trading (pretend money). Nothing in this plan may ever use r
    - Rules that pass become new Explore versions (E, F, G and so on), each with its own pretend $100.
    - Switches off the worst Explore versions after enough trades, and promotes the best ideas to Candidate versions.
    - Writes a weekly report in plain words: what it learned, which versions it started, stopped or promoted, and why.
-3. **Weekly backup**: copies the weekly reports, trade history and a compact Recorder export to the owner's
+3. **Weekly backup** (built): copies the weekly reports, trade history and a compact Recorder export to the owner's
    private GitHub repository, so nothing is lost if the server disappears.
 
 ## Two tiers of versions (until the end of February 2027)

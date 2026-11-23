@@ -44,7 +44,7 @@ From now on, every command runs **on the server**, until step 7.
 
 ```
 sudo apt-get update
-sudo apt-get install -y unzip curl
+sudo apt-get install -y unzip curl git
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt-get install -y nodejs
 mkdir -p ~/meme-bot && unzip -o ~/meme-bot.zip -d ~/meme-bot
@@ -139,6 +139,67 @@ the port in **two** places:
 Then go to **http://YOUR-SERVER-IP:3000**. The bot refuses to start in this mode if no
 password is set. After 5 wrong passwords from one address, that address is locked out
 for 15 minutes.
+
+## 8. Weekly backup to GitHub (a token for the server)
+
+Every week, after the Lab runs, the bot backs up its reports, trades and a compact Recorder
+export to your **separate, private** GitHub repository `meme-bot-backups`. (You created it
+when the backup was first set up on the laptop. If not, see "Creating the backup repository"
+below.) On the laptop it uses your normal GitHub sign-in. The server has no such sign-in, so
+it needs a **token**: a password that can do only one thing, which is write to `meme-bot-backups`.
+
+**Make the token (in your browser, on the laptop):**
+
+1. Go to **https://github.com/settings/personal-access-tokens/new**
+   (or: your picture top right → **Settings** → **Developer settings** → **Personal access
+   tokens** → **Fine-grained tokens** → **Generate new token**).
+2. **Token name:** `meme-bot server backup`
+3. **Expiration:** choose **Custom** and pick a date after you're back, e.g. **31 March 2027**.
+   (When it expires, backups stop working and the Paper Trading page shows "last try failed".)
+4. **Resource owner:** your own account.
+5. **Repository access:** choose **Only select repositories**, then pick **meme-bot-backups**
+   only. Do **not** pick the code repository or "All repositories".
+6. **Permissions** → **Repository permissions** → **Contents** → set to **Read and write**.
+   Leave everything else as it is. GitHub adds "Metadata: Read-only" by itself; that's normal.
+7. Click **Generate token**. Copy the token (it starts with `github_pat_`). GitHub shows it
+   **only once**. Don't save it in a file on the laptop and don't send it to anyone,
+   including Claude. Paste it straight into the server in the next step.
+
+**Put it on the server (on the server):**
+
+```
+cd ~/meme-bot
+nano private.env
+```
+
+Add these two lines at the end. Put your own token after the `=`, and your GitHub name (the
+name in your code repository's address, e.g. `github.com/YOUR-GITHUB-NAME/meme-bot`) in the
+second line:
+
+```
+BACKUP_GITHUB_TOKEN=github_pat_paste-your-token-here
+BACKUP_REPO=YOUR-GITHUB-NAME/meme-bot-backups
+```
+
+Save with **Ctrl + O**, **Enter**, then exit with **Ctrl + X**. Then run:
+
+```
+chmod 600 private.env
+sudo systemctl restart meme-bot
+```
+
+**Test it:** open the Paper Trading page (step 7), scroll to **Backup**, and press **Back up now**.
+After a minute or two it should show "Last successful backup: <today's time>", signed in
+with "token from private.env". If it says the token was not accepted, make a new one
+(steps 1-7) and replace the line in `private.env`.
+
+The token is only read from `private.env`. It is never written to the backup, the logs or
+the page. To stop the server's backups at any time, delete the token on the GitHub page from
+step 1 (**Delete**).
+
+**Creating the backup repository (only if it doesn't exist yet):** on github.com click **+**
+(top right) → **New repository** → Repository name `meme-bot-backups` → choose **Private** →
+leave "Add a README", ".gitignore" and "license" **off** → **Create repository**.
 
 ## Everyday commands (on the server)
 

@@ -200,7 +200,11 @@ async function main() {
 
   // ---------- Part 5: switch off a losing version, promote a winning one ----------
   if (process.env.SHOW_REPORT) console.log(text1);
-  check(started.length === 1 && L.tested.some((t) => t.passed && t.similarTo), 'rules that pick mostly the same coins count as ONE idea, so the places go to different ideas');
+  const condsOf = (v) => new Set(Object.entries(v.plan.entry).filter(([k]) => k !== 'rebuyCooldownMinutes').map(([k, x]) => `${k}=${x}`));
+  const inside = (a, b) => [...a].every((k) => b.has(k));
+  const pairsSame = started.some((a, i) => started.some((b, j) => i < j && (inside(condsOf(a), condsOf(b)) || inside(condsOf(b), condsOf(a)))));
+  const skipped = rep.learning.tested.filter((t) => t.passed && (t.duplicate || t.alreadyRunning)).length;
+  check(!pairsSame && skipped >= 5 && started.length < passed.length, `same-idea rules count as ONE idea: ${started.length} started, ${skipped} passing rules skipped as the same idea`);
   const first = started[0];
   // A second, different version (as if started in an earlier week), to test promotion.
   const added = lv.addExplore({ name: 'Older idea', entry: { minLiquidityUsd: 150000 }, stopLossPercent: 20, takeProfitPercent: 40 }, { reason: 'test' });
@@ -253,7 +257,7 @@ async function main() {
 
   const ok = results.filter(Boolean).length;
   console.log(`\n${ok} of ${results.length} checks passed.`);
-  try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* Windows may still hold the file */ }
+  if (process.env.KEEP_TMP) console.log("TMP", TMP); else try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* Windows may still hold the file */ }
   process.exit(ok === results.length ? 0 : 1);
 }
 main().catch((e) => { console.error('TEST CRASHED:', e); process.exit(1); });

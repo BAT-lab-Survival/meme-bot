@@ -260,4 +260,23 @@ module.exports = {
     beamWidth: 12,              // how many rules are kept and extended at each step of the search
     maxRunMinutes: 90,          // a run taking longer than this is stopped
   },
+
+  // ===================================================================
+  //  BACKUP — weekly copy to your SEPARATE private GitHub repository "meme-bot-backups"
+  //  (not the code repository). Backs up: Lab reports, trade history, paper-trading state,
+  //  Lab version list, and the newest compact Recorder export. NEVER private.env, passwords
+  //  or keys. Laptop: uses the GitHub sign-in that already works. Server: a token in
+  //  private.env (see SERVER-SETUP.md, step 8).
+  // ===================================================================
+  backup: {
+    enabled: true,
+    afterLab: true,             // back up right after each weekly Lab run
+    everyDays: 8,               // safety net: also back up if no backup has worked for this many days
+    maxFileMb: 90,              // every file stays under this (GitHub refuses files over 100 MB); max 90
+    recorderMaxMb: 60,          // the Recorder export stays under this, so the backup repository stays small
+    recorderRecentDays: 14,     // if the full Recorder export is too big: only the newest days (+ a summary)
+    retryMinutes: [30, 60, 120, 360], // after a failed backup, try again after these waits (then every 6 hours)
+    warnRepoMb: 900,            // show a warning on the page when a backup is bigger than this
+    maxRunMinutes: 60,          // a backup taking longer than this is stopped (and tried again later)
+  },
 };
