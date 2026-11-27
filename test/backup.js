@@ -125,8 +125,8 @@ async function main() {
   // A pretend code repository (the server copy has no .git folder, so don't use the real one).
   const codeDir = path.join(TMP, 'code-repo');
   fs.mkdirSync(codeDir, { recursive: true });
-  spawnSync('git', ['init', '-q'], { cwd: codeDir });
-  spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/someone/meme-bot.git'], { cwd: codeDir });
+  require('child_process').spawnSync('git', ['init', '-q'], { cwd: codeDir });
+  require('child_process').spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/someone/meme-bot.git'], { cwd: codeDir });
   const fromCode = B.findRepo({}, codeDir);
   check(fromCode.repo === 'someone/meme-bot-backups', `laptop: the backup repository is found from the code repository's GitHub account (${fromCode.repo})`);
 
