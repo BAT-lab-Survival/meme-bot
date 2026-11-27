@@ -1,6 +1,7 @@
 // The KEEPER: keeps the bot running in the background (laptop: Windows Task Scheduler; cloud
 // server: systemd). It is tiny on purpose, so it practically never fails itself.
-//  - Starts server.js, and starts it again if it stops (waits 5s at first, longer if it keeps crashing).
+//  - Starts server.js, and starts it again if it stops (waits 5s at first, longer if it keeps
+//    crashing, but never more than 50 seconds).
 //  - A planned restart (exit code 4: daily restart, memory build-up, watchdog repair) is restarted
 //    after 2 seconds (but slower if it happens again and again within minutes).
 //  - FROZEN BOT: the bot says "I'm alive" every 20 seconds. If it is silent for 3 minutes, the keeper
@@ -59,6 +60,8 @@ function cleanOldLogs() {
 }
 
 fs.writeFileSync(path.join(DATA_DIR, 'keeper.pid'), String(process.pid));
+// Whatever happens, the bot is started again within 1 minute (owner's rule for running alone).
+const MAX_WAIT_MS = 50_000;
 let wait = 5000;
 let child = null;
 let stopping = false;
@@ -84,30 +87,47 @@ function startBot() {
   const me = child;
   child.stdout.on('data', (d) => write(d.toString()));
   child.stderr.on('data', (d) => write(d.toString()));
+  child.on('error', (e) => {
+    note(`problem with the bot process: ${e && e.message}`);
+    if (!me.pid && child === me) { child = null; if (!stopping) scheduleStart(30_000); } // it never started
+  });
   child.on('message', (m) => { if (m && m.alive) lastBeat = Date.now(); });
   child.on('exit', (code, signal) => {
     if (child === me) child = null;
     if (stopping) return;
     let next;
     if (code === 3) {
-      next = 60_000;
-      note('another copy of the bot is already running; checking again in 1 minute');
+      next = 30_000;
+      note('another copy of the bot is already running; checking again in 30 seconds');
     } else if (code === 4) {
       // Planned restart. If it keeps happening within minutes, slow down (something is wrong).
       quickRestarts = quickRestarts.filter((t) => Date.now() - t < 30 * 60_000);
       quickRestarts.push(Date.now());
-      next = quickRestarts.length > 3 ? Math.min(5 * 60_000, 30_000 * quickRestarts.length) : 2000;
+      next = quickRestarts.length > 3 ? Math.min(MAX_WAIT_MS, 10_000 * quickRestarts.length) : 2000;
       note(`planned restart; starting again in ${Math.round(next / 1000)} seconds`);
     } else {
       // Ran fine for 10+ minutes = a one-off crash: restart quickly. Crashing again and again: wait longer each time.
       if (Date.now() - startedAt > 10 * 60_000) wait = 5000;
       next = wait;
-      wait = Math.min(wait * 2, 5 * 60_000);
+      wait = Math.min(wait * 2, MAX_WAIT_MS);
       note(`the bot stopped (${signal ? 'signal ' + signal : 'exit code ' + code}); restarting in ${Math.round(next / 1000)} seconds`);
     }
-    setTimeout(startBot, next);
+    scheduleStart(next);
   });
 }
+
+// Start again after `ms`. If starting itself fails, try again in 30 seconds.
+let startTimer = null;
+function scheduleStart(ms) {
+  if (startTimer) return;
+  startTimer = setTimeout(() => {
+    startTimer = null;
+    if (child || stopping) return;
+    try { startBot(); } catch (e) { child = null; note(`could not start the bot (${e && e.message}); trying again in 30 seconds`); scheduleStart(30_000); }
+  }, ms);
+}
+// Safety net: no bot and no restart planned (should never happen) = start one.
+setInterval(() => { if (!child && !startTimer && !stopping) { note('no bot running and no restart planned: starting it'); scheduleStart(0); } }, 30_000);
 
 // Frozen? (No "I'm alive" for 3 minutes.) Stop it hard; the exit handler starts it again.
 setInterval(() => {
@@ -129,7 +149,9 @@ function stop(why) {
   if (child) { try { child.disconnect(); } catch { /* already gone */ } }
   setTimeout(() => process.exit(0), 5000);
 }
+// The keeper itself must never die from a surprise error: note it and carry on.
+process.on('uncaughtException', (e) => { note(`keeper error (ignored): ${e && e.stack || e}`); });
 process.on('SIGINT', () => stop('Ctrl + C'));
 process.on('SIGTERM', () => stop('asked to stop'));
 
-startBot();
+scheduleStart(0);

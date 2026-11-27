@@ -26,7 +26,9 @@ function loadPrivateSettings() {
       out[t.slice(0, i).trim()] = t.slice(i + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
     }
   } catch { /* no file: that's fine */ }
-  for (const k of ['BOT_PASSWORD', 'HOST', 'PORT', 'BACKUP_GITHUB_TOKEN', 'BACKUP_REPO']) if (process.env[k]) out[k] = process.env[k];
+  for (const k of ['BOT_PASSWORD', 'HOST', 'PORT', 'BACKUP_GITHUB_TOKEN', 'GITHUB_BACKUP_TOKEN', 'BACKUP_REPO']) if (process.env[k]) out[k] = process.env[k];
+  // Both spellings of the backup token name work (the owner's file uses GITHUB_BACKUP_TOKEN).
+  if (!out.BACKUP_GITHUB_TOKEN && out.GITHUB_BACKUP_TOKEN) out.BACKUP_GITHUB_TOKEN = out.GITHUB_BACKUP_TOKEN;
   return out;
 }
 

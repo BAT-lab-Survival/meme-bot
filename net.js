@@ -95,7 +95,13 @@ function cfg() {
   const num = (v, d) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
   const timeoutMs = Math.min(120, Math.max(10, num(n.timeoutSeconds, 30))) * 1000;
   const maxTimeoutMs = Math.max(timeoutMs, Math.min(300, num(n.maxTimeoutSeconds, 90)) * 1000);
-  return { lowDataMode: !!n.lowDataMode, lowData: n.lowData || {}, timeoutMs, maxTimeoutMs };
+  // TOTAL time (all tries together) a request may take when trading waits for it
+  // (priority 0 = open-trade prices and the SOL price; priority 1 = token list and buy quotes).
+  // Without this, one request on a shaky hotspot could take over 5 minutes (4 tries of up to
+  // 90 s) and freeze trading, as happened on 23 Nov 2026.
+  const tradingBudgetMs = Math.min(60, Math.max(3, num(n.tradingRequestMaxSeconds, 40))) * 1000;
+  const buyBudgetMs = Math.min(180, Math.max(5, num(n.buyRequestMaxSeconds, 60))) * 1000;
+  return { lowDataMode: !!n.lowDataMode, lowData: n.lowData || {}, timeoutMs, maxTimeoutMs, tradingBudgetMs, buyBudgetMs };
 }
 const lowDataMode = () => cfg().lowDataMode;
 
@@ -208,9 +214,11 @@ function savePeriods() {
 // Startup: if the bot was not running for a while (power cut, crash, laptop off), record that,
 // and close an offline period that was still open when it stopped.
 let botOffInfo = null;
+let previousAlive = null; // the last sign of life of the PREVIOUS run (read before it is overwritten)
 function recordDowntime() {
   const alive = readJson(ALIVE_FILE, null);
   const lastAlive = alive && Number(alive.at);
+  previousAlive = lastAlive || null;
   const now = Date.now();
   const open = periods.find((p) => !p.end);
   if (open) {
@@ -315,9 +323,19 @@ function pump() {
     w.resolve();
   }
 }
-function acquire(prio) {
-  if (!line.waiting.length && canStart(prio)) { line.active[prio]++; return Promise.resolve(); }
-  return new Promise((resolve) => { line.waiting.push({ prio, seq: line.seq++, resolve }); pump(); });
+function acquire(prio, maxWaitMs = null) {
+  if (!line.waiting.length && canStart(prio)) { line.active[prio]++; return Promise.resolve(true); }
+  return new Promise((resolve) => {
+    const w = { prio, seq: line.seq++, resolve: () => { if (w.timer) clearTimeout(w.timer); resolve(true); } };
+    if (maxWaitMs != null) {
+      w.timer = setTimeout(() => {
+        const i = line.waiting.indexOf(w);
+        if (i >= 0) { line.waiting.splice(i, 1); resolve(false); } // gave up waiting: no slot was taken
+      }, Math.max(0, maxWaitMs));
+    }
+    line.waiting.push(w);
+    pump();
+  });
 }
 function release(prio) {
   line.active[prio] = Math.max(0, line.active[prio] - 1);
@@ -461,26 +479,57 @@ const OFFLINE_ERROR = 'the internet is down (offline mode: testing the connectio
 // priority: 0 = open-trade prices, 1 = token list / buys, 2 = scam checks (default by source).
 // Returns { status, body, text } for any real answer; throws after the last attempt fails.
 // While offline it throws straight away without using the internet.
-async function request(source, urls, options = {}, { limiter, waits = RETRY_WAITS_MS, priority } = {}) {
+// Trading-critical requests (priority 0 and 1) also have a TOTAL time budget for all tries
+// together (network.tradingRequestMaxSeconds / buyRequestMaxSeconds), so trading never waits
+// minutes for one answer. `maxMs` overrides it.
+function budgetFor(prio, maxMs) {
+  if (maxMs != null) return maxMs;
+  const c = cfg();
+  return prio === 0 ? c.tradingBudgetMs : prio === 1 ? c.buyBudgetMs : null;
+}
+// fetch + reading the answer, with its own timer. The extra hard limit (Promise.race) frees the
+// slot in the line even if fetch ever ignored its timer.
+async function fetchText(url, options, timeoutMs) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), timeoutMs);
+  let hard;
+  try {
+    return await Promise.race([
+      (async () => { const res = await fetch(url, { ...options, signal: ctl.signal }); return { res, text: await res.text() }; })(),
+      new Promise((_, reject) => { hard = setTimeout(() => reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), timeoutMs + 5000); }),
+    ]);
+  } finally { clearTimeout(timer); clearTimeout(hard); }
+}
+
+async function request(source, urls, options = {}, { limiter, waits = RETRY_WAITS_MS, priority, maxMs } = {}) {
   urls = [].concat(urls);
   const prio = priority ?? DEFAULT_PRIORITY[source] ?? 2;
+  const budget = budgetFor(prio, maxMs);
+  const deadline = budget != null ? Date.now() + budget : Infinity;
+  const left = () => deadline - Date.now();
   let lastErr = 'unknown error';
   for (let attempt = 0; attempt <= waits.length; attempt++) {
     if (offline) { lastErr = OFFLINE_ERROR; break; }
-    if (attempt > 0) await sleep(waits[attempt - 1] * (degraded() ? 2 : 1)); // wait longer on a bad connection
+    if (attempt > 0) {
+      const pause = waits[attempt - 1] * (degraded() ? 2 : 1); // wait longer on a bad connection
+      if (left() < pause + 1000) { lastErr += ` (gave up after ${Math.round(budget / 1000)} seconds in total, so trading doesn't wait)`; break; }
+      await sleep(pause);
+    }
     if (offline) { lastErr = OFFLINE_ERROR; break; }
-    await acquire(prio);
+    if (!(await acquire(prio, budget != null ? Math.max(0, left() - 1000) : null))) {
+      lastErr = `too many requests waiting; gave up after ${Math.round(budget / 1000)} seconds so trading doesn't wait`;
+      break;
+    }
     let netOk = null;
     const started = Date.now();
     const url = urls[attempt % urls.length];
     let host = 'unknown';
     try { host = new URL(url).hostname; } catch { /* keep 'unknown' */ }
-    const timeoutMs = timeoutFor(host, attempt);
+    const timeoutMs = Math.max(1000, Math.min(timeoutFor(host, attempt), left()));
     try {
       if (offline) { lastErr = OFFLINE_ERROR; break; }
       if (limiter) await limiter();
-      const res = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
-      const text = await res.text();
+      const { res, text } = await fetchText(url, options, Math.max(1000, Math.min(timeoutMs, left())));
       netOk = true;
       noteTry(true, Date.now() - started, host);
       if (res.status === 429 || res.status >= 500) {
@@ -576,6 +625,7 @@ module.exports = {
   init, request, report, connection, offlinePeriods, dataUsage, log, stamp, duration, plainError, sleep,
   setSettingsGetter, onConnectionChange, isOffline, lowDataMode, cfg, quality, backgroundPauseMs, flush,
   getBotOffInfo: () => botOffInfo,
+  previousAlive: () => previousAlive,
   // for tests only
   _test: { goOffline, goOnline, noteTry, evaluate },
 };

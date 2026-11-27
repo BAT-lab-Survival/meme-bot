@@ -297,10 +297,13 @@ async function holdersLoop() {
 // Sellable & market depth — Jupiter round trip: quote buying $X of the token with SOL,
 // then quote selling those exact tokens straight back. Needs no outside price, includes all fees.
 let solBusy = null;
+let solBusyAt = 0;
 async function refreshSolPrice() {
   if (solUsd && Date.now() - solUsdAt < 60_000) return;
-  if (solBusy) return solBusy; // one fetch at a time
-  solBusy = (async () => {
+  // One fetch at a time, but never wait for one that is already 2 minutes old (it is stuck).
+  if (solBusy && Date.now() - solBusyAt < 2 * 60_000) return solBusy;
+  solBusyAt = Date.now();
+  const mine = (async () => {
     if (sources.tryPrimary(B_SOL)) {
       try {
         // Priority 0: every price of an open trade depends on the SOL price.
@@ -329,8 +332,9 @@ async function refreshSolPrice() {
     } catch {
       // Both down: the old price is kept but marked with its time, so the paper trader pauses.
     }
-  })().finally(() => { solBusy = null; });
-  return solBusy;
+  })().finally(() => { if (solBusy === mine) solBusy = null; });
+  solBusy = mine;
+  return mine;
 }
 
 const noRoute = (status, text) => status === 400 && /ROUTE|TRADABLE|NOT_FOUND/i.test(text);
@@ -671,8 +675,12 @@ const jupiterDown = () => sources.onBackup('prices');
 const solPriceSource = () => solSource;
 
 // The SOL price and WHEN it was last fetched successfully (so callers can tell if it's out of date).
+// Never waits more than 45 seconds: after that it answers with the last price (marked with its
+// time, so the paper trader pauses instead of using an old price), and the fetch carries on.
 async function getSolPrice() {
-  await refreshSolPrice();
+  let timer;
+  await Promise.race([refreshSolPrice().catch(() => {}), new Promise((r) => { timer = setTimeout(r, 45_000); })]);
+  clearTimeout(timer);
   return { usd: solUsd, at: solUsdAt };
 }
 const solPriceAt = () => solUsdAt;

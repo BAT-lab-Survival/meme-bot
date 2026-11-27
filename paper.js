@@ -209,7 +209,11 @@ function equityOf(v, s) {
 }
 
 // One quote per token we hold (for the biggest amount held), used to value every position in it.
-async function updatePrices(solUsd) {
+// Tokens with the OLDEST price go first, 3 at a time, and no new quote is started after
+// `untilMs`: on a very bad connection some tokens wait for the next step (they keep their old,
+// time-marked price and are never sold at it), but the step always finishes in time.
+const PRICE_PARALLEL = 3;
+async function updatePrices(solUsd, untilMs = Infinity) {
   const held = {};
   for (const v of Object.values(state.versions)) {
     for (const pos of v.positions) {
@@ -219,16 +223,21 @@ async function updatePrices(solUsd) {
   }
   for (const t of Object.keys(prices)) if (!held[t]) delete prices[t];
   await checks.prefetchBackupPrices(Object.keys(held)); // Jupiter down: one DexScreener request for many tokens
-  for (const [token, amt] of Object.entries(held)) {
-    if (amt <= 0n) continue;
-    if (net.isOffline()) return; // keep the old prices (marked with their time); they are never sold at
-    if (stale()) return;
-    // Jupiter quote, or (only while Jupiter is down) a DexScreener estimate. Top priority.
-    const q = await checks.sellQuote(token, amt.toString());
-    if (q.noRoute) prices[token] = { usdPerRaw: null, noRoute: true, at: Date.now(), src: q.source };
-    else if (q.err) prices[token] = { ...(prices[token] || {}), err: q.err, errAt: Date.now() };
-    else prices[token] = { usdPerRaw: (Number(q.outAmount) / 1e9) * solUsd / Number(amt), at: Date.now(), src: q.source };
-  }
+  const lastTry = (t) => { const p = prices[t]; return p ? Math.max(p.at || 0, p.errAt || 0) : 0; };
+  const todo = Object.entries(held).filter(([, amt]) => amt > 0n).sort((a, b) => lastTry(a[0]) - lastTry(b[0]));
+  const worker = async () => {
+    while (todo.length) {
+      if (net.isOffline() || stale() || Date.now() > untilMs) return; // keep the old prices (marked with their time); they are never sold at
+      const [token, amt] = todo.shift();
+      // Jupiter quote, or (only while Jupiter is down) a DexScreener estimate. Top priority.
+      const q = await checks.sellQuote(token, amt.toString());
+      if (stale()) return;
+      if (q.noRoute) prices[token] = { usdPerRaw: null, noRoute: true, at: Date.now(), src: q.source };
+      else if (q.err) prices[token] = { ...(prices[token] || {}), err: q.err, errAt: Date.now() };
+      else prices[token] = { usdPerRaw: (Number(q.outAmount) / 1e9) * solUsd / Number(amt), at: Date.now(), src: q.source };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PRICE_PARALLEL, todo.length) }, worker));
 }
 
 // ---------------- pretend buy & sell ----------------
@@ -270,6 +279,7 @@ async function paperSell(v, key, pos, fraction, reason, s, solUsd) {
   const amount = fraction >= 1 ? held : (held * BigInt(Math.round(fraction * 1e6))) / 1_000_000n;
   if (amount <= 0n) return false;
   if (!solFresh()) return false; // never "sell" at an out-of-date SOL price; try again when it is back
+  if (stale()) return false;
   const q = await checks.sellQuote(pos.token, amount.toString()); // Jupiter, or the DexScreener backup while Jupiter is down
   if (stale()) return false; // this loop was replaced by the watchdog while it waited: it must not trade
   if (!q.outAmount) {
@@ -312,6 +322,7 @@ async function paperSell(v, key, pos, fraction, reason, s, solUsd) {
 
 // ---------------- selling rules ----------------
 async function checkExits(v, key, s, solUsd) {
+  if (stale()) return;
   const plan = s.versions[key] || {};
   const stopLoss = stopLossFor(s, plan);
   for (const pos of [...v.positions]) {
@@ -535,6 +546,7 @@ async function checkExploreRisk(v, key, s, solUsd, equity, fresh) {
 }
 
 async function checkRisk(v, key, s, solUsd) {
+  if (stale()) return;
   if (isRetired(s, key)) return retireVersion(v, key, s, solUsd);
   const equity = equityOf(v, s);
   // Loss limits are only judged on real, recent prices, never on old or guessed ones.
@@ -637,11 +649,35 @@ async function tryBuys(v, key, signals, s, solUsd) {
 //  - the PRICE loop re-prices open trades and applies the selling and safety rules (top priority);
 //  - the SCAN loop loads the token list, finds buy signals and buys.
 // They change the pretend wallets only while holding this lock, one at a time.
-let lockChain = Promise.resolve();
+// A step that runs out of time (see runLoop) gives the lock up at once, and anything of it
+// still waiting for the lock is dropped, so a stuck step can never block the next one.
+const lock = { holder: null, waiters: [] };
 function withLock(fn) {
-  const run = lockChain.then(fn, fn);
-  lockChain = run.catch(() => {});
-  return run;
+  const ctx = loopCtx.getStore() || { epoch: null, cancelled: false };
+  return new Promise((resolve, reject) => {
+    const go = () => loopCtx.run(ctx, async () => {
+      lock.holder = ctx;
+      try {
+        if (stale()) throw new Error('this trading step was stopped (it took too long or was replaced)');
+        resolve(await fn());
+      } catch (e) { reject(e); } finally { if (lock.holder === ctx) handOverLock(); }
+    });
+    if (!lock.holder) go(); else lock.waiters.push({ ctx, go, reject });
+  });
+}
+function handOverLock() {
+  lock.holder = null;
+  while (lock.waiters.length) {
+    const w = lock.waiters.shift();
+    if (w.ctx.cancelled) { w.reject(new Error('this trading step was stopped (it took too long)')); continue; }
+    w.go();
+    return;
+  }
+}
+function cancelStep(ctx) {
+  ctx.cancelled = true;
+  lock.waiters = lock.waiters.filter((w) => { if (w.ctx !== ctx) return true; w.reject(new Error('this trading step was stopped (it took too long)')); return false; });
+  if (lock.holder === ctx) handOverLock();
 }
 
 // Never buy from a token list older than this (e.g. a saved copy kept during an internet problem).
@@ -683,8 +719,9 @@ async function priceTick() {
   // Without an up-to-date SOL price: do nothing at all (no buys, no sells) and show a warning.
   if (solOk) {
     await withLock(async () => {
-      await updatePrices(solUsd);
+      await updatePrices(solUsd, Date.now() + 45_000);
       for (const [key, v] of Object.entries(state.versions)) {
+        if (stale()) return;
         if (!s.versions[key]) continue;
         if (v.status === 'running') await checkExits(v, key, s, solUsd);
         await checkRisk(v, key, s, solUsd);
@@ -731,12 +768,15 @@ async function scanTick() {
   }
   engine.signalGroups = groups;
   if (Date.now() - engine.listAt > LIST_MAX_AGE_MS) return; // only an old saved copy of the list: don't buy from it
-  await withLock(async () => {
-    if (!solFresh() || net.isOffline()) return; // the SOL price may have gone stale while we were busy
-    for (const [key, v] of Object.entries(state.versions)) {
-      if (s.versions[key] && !isRetired(s, key)) await tryBuys(v, key, byRule.get(entryFor(s, key)), s, engine.solUsd);
-    }
-  });
+  // The lock is taken per version, so the price checks of open trades (stop-losses) get their
+  // turn in between instead of waiting for every version's buy quotes.
+  for (const [key, v] of Object.entries(state.versions)) {
+    if (!s.versions[key] || isRetired(s, key)) continue;
+    await withLock(async () => {
+      if (!solFresh() || net.isOffline()) return; // the SOL price may have gone stale while we were busy
+      await tryBuys(v, key, byRule.get(entryFor(s, key)), s, engine.solUsd);
+    });
+  }
 }
 
 // Open trades whose own price couldn't be updated: they wait (no selling at an old price).
@@ -773,12 +813,14 @@ function setPaused(on, why) {
 // up, stale() tells it it was replaced, so it stops and never buys or sells.
 let loopEpoch = 0;
 const loopCtx = new AsyncLocalStorage();
-function stale() { const c = loopCtx.getStore(); return !!c && c.epoch !== loopEpoch; }
-const health = { priceDoneAt: null, scanDoneAt: null, priceStartedAt: null, scanStartedAt: null, restarts: 0, lastRestart: null };
+function stale() { const c = loopCtx.getStore(); return !!c && (!!c.cancelled || (c.epoch != null && c.epoch !== loopEpoch)); }
+const health = { priceDoneAt: null, scanDoneAt: null, priceStartedAt: null, scanStartedAt: null, restarts: 0, lastRestart: null, stepTimeouts: 0 };
 
 function restartLoops(why) {
   loopEpoch++;
-  lockChain = Promise.resolve(); // the old loop may be stuck holding the lock
+  // The old loop may be stuck holding the lock: take it away from it.
+  for (const w of lock.waiters.splice(0)) { w.ctx.cancelled = true; w.reject(new Error('the trading loops were restarted')); }
+  if (lock.holder) cancelStep(lock.holder);
   health.restarts++;
   health.lastRestart = { at: Date.now(), why };
   net.log(`Paper trading: restarting the trading loops (${why}).`);
@@ -791,11 +833,38 @@ function restartLoops(why) {
 // Wait until no trading step is in progress, then save (used before a planned restart).
 const quiesce = () => withLock(async () => { save(); });
 
+// Longest time one step may take (settings.system.priceStepMaxSeconds / scanStepMaxSeconds).
+// After that the step is stopped: it can no longer buy or sell (stale()), it gives up the lock,
+// and the loop simply starts its next step. So trading never freezes, whatever the internet does.
+function stepLimitMs(name) {
+  let c = {};
+  try { c = checks.getSettings().system || {}; } catch { /* defaults */ }
+  const n = (v, d) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
+  return name === 'price' ? Math.min(150, n(c.priceStepMaxSeconds, 120)) * 1000 : Math.min(900, n(c.scanStepMaxSeconds, 480)) * 1000;
+}
+async function runStep(name, fn, ctx) {
+  const limit = stepLimitMs(name);
+  let timer;
+  const step = loopCtx.run(ctx, fn);
+  step.catch(() => {}); // if it fails after being stopped, nobody is waiting for it any more
+  try {
+    return await Promise.race([step, new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        cancelStep(ctx);
+        health.stepTimeouts++;
+        const msg = `One ${name === 'price' ? 'price-check' : 'token-list'} step of paper trading took longer than ${Math.round(limit / 1000)} s (very slow or broken internet): it was stopped and the next step started. A stopped step can never buy or sell.`;
+        try { system.event('watchdog', msg); } catch { /* not important */ }
+        reject(new Error(`a step took longer than ${Math.round(limit / 1000)} s; stopped it and started the next one`));
+      }, limit);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
 async function runLoop(name, fn, epoch = loopEpoch) {
   while (epoch === loopEpoch) {
     health[name + 'StartedAt'] = Date.now();
     try {
-      await loopCtx.run({ epoch }, fn);
+      await runStep(name, fn, { epoch, cancelled: false, name });
       if (epoch !== loopEpoch) return; // replaced while it was running
       loopErrors[name] = null;
       health[name + 'DoneAt'] = Date.now();
@@ -832,6 +901,12 @@ function start() {
   }
   runLoop('price', priceTick);
   runLoop('scan', scanTick);
+}
+
+// The computer was asleep: nothing ran, so nothing was frozen. Give the loops fresh time.
+function noteWake() {
+  const now = Date.now();
+  health.priceDoneAt = now; health.scanDoneAt = now;
 }
 
 // For the watchdog (system.js).
@@ -948,6 +1023,6 @@ function restartVersion(key) {
 
 const saveNow = () => { if (state) save(); };
 
-module.exports = { start, summary, setEmergencyStop, restartVersion, saveNow, describePlan, restartLoops, loopHealth, quiesce,
+module.exports = { start, summary, setEmergencyStop, restartVersion, saveNow, describePlan, restartLoops, loopHealth, quiesce, noteWake,
   // for the tests only
-  _test: { stale, loopCtx, epoch: () => loopEpoch, load, paperSettings, checkRisk, checkExits, tryBuys, rulesId, buyBlockReason, prices, state: () => state, equityOf } };
+  _test: { stale, loopCtx, withLock, lock, runStep, updatePrices, epoch: () => loopEpoch, load, paperSettings, checkRisk, checkExits, tryBuys, rulesId, buyBlockReason, prices, state: () => state, equityOf } };

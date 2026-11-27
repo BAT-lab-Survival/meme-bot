@@ -13,6 +13,7 @@
     "test-lab": "node test/lab.js",
     "test-backup": "node test/backup.js",
     "test-selfrepair": "node test/selfrepair.js",
-    "check-ready": "node check-ready.js"
+    "check-ready": "node check-ready.js",
+    "test-nofreeze": "node test/no-freeze.js"
   }
 }
