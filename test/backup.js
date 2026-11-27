@@ -122,8 +122,13 @@ async function main() {
   check(B.scrub(`fatal: ${token} x ghp_abcdefghijklmnopqrstuvwxyz0123456789 AUTHORIZATION: basic eDp5`, [token]).match(/\[hidden\]/g).length === 3, 'token-looking text is hidden from messages');
   check(/not found/.test(B.explain('remote: Repository not found.', 'me/meme-bot-backups', false)) && /sign-in/.test(B.explain('fatal: could not read Username', 'x', false)) && /token/.test(B.explain('HTTP 403', 'x', true)), 'common GitHub problems are explained in plain words');
   check(B.findRepo({ BACKUP_REPO: 'someone/meme-bot-backups' }, TMP).repo === 'someone/meme-bot-backups' && B.findRepo({ BACKUP_REPO: 'bad name; rm' }, TMP).error, 'BACKUP_REPO from private.env is used (and checked)');
-  const fromCode = B.findRepo({}, path.join(__dirname, '..'));
-  check(fromCode.repo && fromCode.repo.endsWith('/meme-bot-backups'), `laptop: the backup repository is found from the code repository's GitHub account (${fromCode.repo})`);
+  // A pretend code repository (the server copy has no .git folder, so don't use the real one).
+  const codeDir = path.join(TMP, 'code-repo');
+  fs.mkdirSync(codeDir, { recursive: true });
+  spawnSync('git', ['init', '-q'], { cwd: codeDir });
+  spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/someone/meme-bot.git'], { cwd: codeDir });
+  const fromCode = B.findRepo({}, codeDir);
+  check(fromCode.repo === 'someone/meme-bot-backups', `laptop: the backup repository is found from the code repository's GitHub account (${fromCode.repo})`);
 
   // ---------- 6. The timer in the bot: failure -> retry later; then success ----------
   process.env.BACKUP_TEST_REMOTE = fileUrl(path.join(TMP, 'missing.git'));

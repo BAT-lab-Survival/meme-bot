@@ -134,7 +134,7 @@ async function main() {
   part2();
 
   // ---------- Part 3: less than 7 days of data -> short report only ----------
-  const now = Math.floor(Date.now() / 1000);
+  const now = Number(process.env.LAB_TEST_NOW) || Math.floor(Date.now() / 1000);
   const small = path.join(TMP, 'small');
   fs.mkdirSync(small);
   makeDb(small, 3, now);

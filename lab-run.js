@@ -137,8 +137,16 @@ function runLab({ dataDir, now = Math.floor(Date.now() / 1000), settings, trigge
   const condSet = (entry) => new Set(Object.entries(entry).filter(([k]) => k !== 'rebuyCooldownMinutes').map(([k, v]) => `${k}=${v}`));
   const ideas = [...reg2.versions.filter((x) => x.tier === 'explore' && (x.status === 'active' || x.status === 'retired'))
     .map((x) => { const c = labVersions.cleanPlan(x.plan).plan; return c ? { set: condSet(c.entry), active: x.status === 'active' } : null; }).filter(Boolean)];
+  // Also the same idea: rules that differ in only ONE condition (and share at least 2), or that
+  // use exactly the same kinds of conditions with only slightly different numbers. Otherwise four
+  // near-copies of one rule can take all the free places in one week.
   const within = (a, b) => [...a].every((k) => b.has(k));
-  const sameIdea = (set) => ideas.find((i) => within(i.set, set) || within(set, i.set));
+  const kindsOf = (set) => [...set].map((k) => k.split('=')[0]).sort().join('&');
+  const nearCopy = (a, b) => {
+    const common = [...a].filter((k) => b.has(k)).length;
+    return (common >= 2 && common >= Math.max(a.size, b.size) - 1) || kindsOf(a) === kindsOf(b);
+  };
+  const sameIdea = (set) => ideas.find((i) => within(i.set, set) || within(set, i.set) || nearCopy(i.set, set));
   let free = Math.min(exploreCfg.maxVersions - active.length, cfg.maxNewVersionsPerWeek);
   if (ended) report.notes.push(`The Explore testing period ended on ${exploreCfg.endDate}, so no new Explore versions were started.`);
   for (const t of passed) {

@@ -287,7 +287,7 @@ module.exports = {
   system: {
     dailyRestart: true,         // restart the whole bot once a day (clears memory build-up; nothing is lost)
     dailyRestartTime: '04:30',  // ...at this quiet time (server clock). Never during the Lab, a backup or an export.
-    maxMemoryMb: 700,           // restart earlier if the bot uses more memory than this
+    maxMemoryMb: 550,           // restart earlier if the bot uses more memory than this (server has 1 GB + 2 GB swap)
     lowDiskGb: 2,               // below this much free disk: delete temp files, old logs, then the OLDEST Recorder days
     priceLoopMaxMinutes: 3,     // trading's price loop must make progress within this time, or it is restarted
     scanLoopMaxMinutes: 15,     // the token-list loop: same, with more time (slow internet)

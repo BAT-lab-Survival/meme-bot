@@ -120,7 +120,10 @@ async function main() {
   ];
   for (const [name, url, ok, opts] of tests) {
     try {
-      const r = await get(url, opts);
+      let r = await get(url, opts);
+      // 429 = "too many requests": the running bot shares this free limit. Wait and ask again.
+      for (let i = 0; i < 3 && r.status === 429; i++) { await new Promise((res) => setTimeout(res, 30_000)); r = await get(url, opts); }
+      if (r.status === 429) { add('WARN', name, 'answers, but says "too many requests" (the running bot uses the same free limit)', 'normal now and then; if the page shows the token list, all is fine'); continue; }
       if (r.date && !serverDate) serverDate = Date.parse(r.date);
       add(ok(r) ? 'PASS' : 'FAIL', name, `answered ${r.status} in ${r.ms} ms`, 'check the internet connection; if only this one fails, it is probably down for a while (the bot handles that)');
     } catch (e) { add('FAIL', name, `no answer (${e.cause && e.cause.code || e.message})`, 'check the internet connection / firewall of the server'); }

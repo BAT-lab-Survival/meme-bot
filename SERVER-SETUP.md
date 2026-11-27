@@ -1,254 +1,174 @@
-# Running the bot on an Ubuntu cloud server (Oracle Cloud Always Free)
+# The bot's cloud server: what was set up, and how to use it
 
-This puts the bot on a computer in the cloud that runs 24/7, so it keeps paper trading
-when your laptop is off. It is still **paper trading only: no wallet, no real money.**
+The bot runs 24/7 on an Oracle Cloud "Always Free" server. It is still **paper trading only:
+no wallet, no real money.** This file records exactly what was done on 27 Nov 2026, so it can
+be repeated on a new server if ever needed.
 
-Lines in grey boxes are commands. You type (or paste) them exactly, then press Enter.
-`YOUR-SERVER-IP` means the "Public IP address" shown on your Oracle instance page.
+| | |
+|---|---|
+| Server | Oracle Cloud, Ubuntu 22.04, shape VM.Standard.E2.1.Micro (1 GB memory + 2 GB swap) |
+| Address | `145.241.188.214`, user `ubuntu` |
+| Key on the laptop | `C:\Users\ADMIN\.ssh\oracle-meme-bot.key` (only your Windows user may read it) |
+| Short name | `memebot` (set in `C:\Users\ADMIN\.ssh\config`, so `ssh memebot` is enough) |
+| Bot folder on the server | `/home/ubuntu/meme-bot` |
+| Time zone | Africa/Harare (the "10% loss in one day" rule uses this clock) |
+| Node.js | v26 (same major version as the laptop), from NodeSource |
 
-## Two things to know first
+**Never share the key file or paste its contents to anyone, including Claude.**
 
-- **Your Oracle SSH key file** (it looks like `ssh-key-2026-xx-xx.key`) is the key to your
-  server. Keep it in a safe folder. Never share it, and never paste its contents to anyone,
-  including Claude.
-- **Your password travels unencrypted when you open the site with plain `http://`.**
-  Someone snooping on the same Wi-Fi could read it. That's why step 7 has a safer option
-  (Option A) that needs no open internet port at all. Start with Option A.
+## How to check on the bot (from the laptop)
 
-## 1. Make a package of the bot (on your laptop)
-
-Open PowerShell in the bot folder (`C:\Users\ADMIN\meme-bot`) and run:
-
-```
-git archive -o meme-bot.zip HEAD
-```
-
-This packs only the committed code. Your password file (`private.env`) and the `data`
-folder are **not** included. That's on purpose.
-
-## 2. Copy it to the server (on your laptop)
+**See the website:** open PowerShell and run this one command, leave the window open:
 
 ```
-scp -i C:\path\to\ssh-key.key meme-bot.zip ubuntu@YOUR-SERVER-IP:~
+ssh -N -L 3001:localhost:3000 memebot
 ```
 
-## 3. Log in to the server (on your laptop)
+Then open **http://localhost:3001** (token list) or **http://localhost:3001/paper** (paper
+trading, Lab, Backup, System) and log in with your website password. Close the window (or
+Ctrl + C) to close the tunnel. The website is **not** open to the internet; only this tunnel reaches it.
 
+**Log in to the server:** `ssh memebot`. Useful commands there:
+
+| What | Command |
+|---|---|
+| Is it running? | `systemctl status meme-bot` (q to leave) |
+| Live messages | `tail -f ~/meme-bot/data/logs/bot-$(date +%F).log` (Ctrl + C to leave) |
+| Full self-check (3-5 min) | `cd ~/meme-bot && npm run check-ready` |
+| Restart | `sudo systemctl restart meme-bot` |
+| Stop / start | `sudo systemctl stop meme-bot` / `sudo systemctl start meme-bot` |
+| Memory | `free -m` |
+
+## What was done, step by step
+
+### 0. Key and connection (laptop)
+- Moved `Downloads\ssh-key-2026-11-27.key` to `C:\Users\ADMIN\.ssh\oracle-meme-bot.key`.
+- Windows permissions: inheritance removed, only `ADMIN` may read it (`icacls <key> /inheritance:r`
+  then `icacls <key> /grant:r ADMIN:(R)`), otherwise ssh refuses the key.
+- `C:\Users\ADMIN\.ssh\config`:
+  ```
+  Host memebot
+      HostName 145.241.188.214
+      User ubuntu
+      IdentityFile ~/.ssh/oracle-meme-bot.key
+      IdentitiesOnly yes
+      ServerAliveInterval 30
+      ServerAliveCountMax 6
+  ```
+
+### 1. Updates, swap, clock (server)
 ```
-ssh -i C:\path\to\ssh-key.key ubuntu@YOUR-SERVER-IP
+sudo timedatectl set-timezone Africa/Harare
+sudo apt-get update && sudo apt-get -y upgrade
+sudo apt-get -y install unattended-upgrades iptables-persistent sqlite3 git
 ```
+- Automatic security updates: `/etc/apt/apt.conf.d/20auto-upgrades` (daily list update +
+  unattended-upgrade, weekly clean-up).
+- Automatic reboot when an update needs it, at **05:15** (after the 04:30 daily bot restart,
+  outside the Sunday 02:00 Lab): `/etc/apt/apt.conf.d/52meme-bot-reboot`. The bot starts again by itself.
+- Swap: `/swapfile` 2 GB (in `/etc/fstab`), `vm.swappiness=10` (`/etc/sysctl.d/99-swap.conf`).
+- Rebooted once to finish the updates.
 
-From now on, every command runs **on the server**, until step 7.
+### 2. Lock-down (server)
+- SSH: `/etc/ssh/sshd_config.d/00-meme-bot-hardening.conf`: key login only
+  (`PasswordAuthentication no`, `KbdInteractiveAuthentication no`), `PermitRootLogin no`,
+  `MaxAuthTries 3`, `X11Forwarding no`.
+- Firewall: Oracle's own iptables rules were kept (they allow only SSH port 22 in, everything
+  else is rejected). IPv6: only SSH allowed (`ip6tables`, policy DROP). Saved with
+  `sudo netfilter-persistent save`. (Don't use `ufw` on Oracle images; it can break their rules.)
+- `rpcbind` (not needed) switched off.
+- The bot listens on `127.0.0.1:3000` only (`HOST=127.0.0.1` in `private.env`). Nothing was
+  opened on the Oracle website (Security List) either.
 
-## 4. Install Node.js, unpack the bot, set the clock
-
+### 3. Node.js and the code
 ```
-sudo apt-get update
-sudo apt-get install -y unzip curl git
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+curl -fsSL https://deb.nodesource.com/setup_26.x -o /tmp/ns.sh && sudo -E bash /tmp/ns.sh
 sudo apt-get install -y nodejs
-mkdir -p ~/meme-bot && unzip -o ~/meme-bot.zip -d ~/meme-bot
-sudo timedatectl set-timezone Africa/Johannesburg
 ```
-
-The last line matters: the "stop after a 10% loss in one day" rule uses the server's
-clock to decide when a new day starts. Without it the server would use UK time (UTC).
-
-## 5. Create the private settings file (password)
-
+Code copied from the laptop with scp (no GitHub needed). On the laptop, in the bot folder:
 ```
-cd ~/meme-bot
-cp private.env.example private.env
-nano private.env
+git archive --format=tar.gz -o code.tgz HEAD
+scp code.tgz memebot:/tmp/code.tgz
+ssh memebot "mkdir -p ~/meme-bot && tar -xzf /tmp/code.tgz -C ~/meme-bot"
 ```
+The package contains only committed code: never `private.env`, `data/` or keys.
+The bot needs no `npm install` (no outside packages).
 
-In the editor:
-- Change `BOT_PASSWORD=` to a long password of your own. You can reuse your laptop
-  password, or pick a new one.
-- For **Option A** (safest, step 7), leave `HOST=127.0.0.1`.
-  For **Option B**, change it to `HOST=0.0.0.0`.
+### 4. Saved data
+The laptop bot was stopped first (`stop-bot.bat`), then the whole `data` folder (trades,
+paper state, Recorder database, Lab state, problem diary) was packed, copied and checked:
+every file's checksum on the server matched the laptop, and the Recorder database passed
+SQLite's integrity check.
 
-Save with **Ctrl + O**, then **Enter**, then exit with **Ctrl + X**. Next, make the file
-readable only by you:
+### 5. private.env
+Copied with `scp private.env memebot:meme-bot/private.env` (contents never shown), then
+`chmod 600`. `BACKUP_REPO=BAT-lab-Survival/meme-bot-backups` was added on the server, because the
+server copy has no git folder to find it from. The token may be called `BACKUP_GITHUB_TOKEN` or
+`GITHUB_BACKUP_TOKEN`; both work.
 
+### 6. systemd service
+`/etc/systemd/system/meme-bot.service`:
 ```
-chmod 600 private.env
-```
-
-Test it once:
-
-```
-node server.js
-```
-
-You should see "Password login is ON". Press **Ctrl + C** to stop it.
-
-## 6. Keep it running after crashes and reboots
-
-This registers the bot as a system service: Ubuntu starts it at boot. It runs the
-**keeper** (`keeper.js`), which starts the bot, restarts it after a crash, and also restarts
-it if it ever freezes completely (no "I'm alive" signal for 3 minutes). systemd in turn restarts
-the keeper if needed. The bot also restarts itself once a day at 04:30 to clear memory build-up.
-
-```
-sudo tee /etc/systemd/system/meme-bot.service > /dev/null <<'EOF'
 [Unit]
-Description=Meme coin paper-trading bot
+Description=Meme coin paper-trading bot (keeper + server)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 User=ubuntu
 WorkingDirectory=/home/ubuntu/meme-bot
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=400
 ExecStart=/usr/bin/node keeper.js
 Restart=always
-RestartSec=10
+RestartSec=5
 KillMode=mixed
 TimeoutStopSec=30
+MemoryHigh=800M
+MemoryMax=1500M
+OOMScoreAdjust=200
 
 [Install]
 WantedBy=multi-user.target
-EOF
-sudo systemctl daemon-reload
-sudo systemctl enable --now meme-bot
-sudo systemctl status meme-bot
 ```
+Then `sudo systemctl daemon-reload && sudo systemctl enable --now meme-bot`.
+System log size capped: `/etc/systemd/journald.conf.d/size.conf` with `SystemMaxUse=100M`.
 
-It should say **active (running)** in green. Press **q** to leave that screen.
+How restarts work (always within 1 minute):
+- The **keeper** (`keeper.js`) runs the bot and starts it again after any exit, crash or
+  planned restart: 2-5 seconds at first, never more than 50 seconds. If the bot is frozen (no
+  "I'm alive" for 3 minutes) it is killed and started again.
+- If the keeper itself stops, systemd starts it again after 5 seconds, and never gives up
+  (`StartLimitIntervalSec=0`). At boot it starts automatically.
+- Tested on 27 Nov 2026: reboot, killing the bot, and killing the keeper all came back by themselves.
 
-**Keep the system's own logs small** (the bot's own logs are in `~/meme-bot/data/logs`: kept
-7 days, at most 100 MB, deleted automatically):
+Memory: the bot uses about 100-150 MB; it restarts itself cleanly above 550 MB
+(`settings.system.maxMemoryMb`). The Lab and backup run as separate processes with at most
+512 MB each (a full-size Lab run adds about 50 MB). 1 GB + 2 GB swap is plenty.
 
+### 7. Check and backup
+`npm run check-ready` on the server, then one real backup ("Back up now" on the Paper page,
+or `curl -s -X POST -H "x-owner: yes" ...` through the tunnel). The backup repository
+`BAT-lab-Survival/meme-bot-backups` (private) was created on 27 Nov 2026. The server's token must
+be allowed to use **only** that repository with **Contents: Read and write**
+(github.com/settings/personal-access-tokens → the token → Edit). It should expire after you are back.
+
+### 8. Laptop
+Auto-start on the laptop was removed (`autostart-off.bat`), so two bots never run at once and
+fight over the backups. Don't start the bot on the laptop while the server runs it.
+
+## Updating the bot later
+
+On the laptop, in the bot folder:
 ```
-sudo mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nSystemMaxUse=100M\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
-sudo systemctl restart systemd-journald
+git archive --format=tar.gz -o code.tgz HEAD
+scp code.tgz memebot:/tmp/code.tgz
+ssh memebot "tar -xzf /tmp/code.tgz -C ~/meme-bot && sudo systemctl restart meme-bot"
 ```
+`private.env` and `data/` on the server are kept (the package never contains them).
 
-**Already set up with the older version of this step?** Run the whole `sudo tee ...` block above
-again (it replaces the old one), then `sudo systemctl daemon-reload && sudo systemctl restart meme-bot`.
-
-## 7. Open the website
-
-**Option A — safest (recommended): a private tunnel. No open port, password never on the open internet.**
-Keep `HOST=127.0.0.1` on the server. On your **laptop**, open a new PowerShell window and run:
-
-```
-ssh -i C:\path\to\ssh-key.key -N -L 3001:localhost:3000 ubuntu@YOUR-SERVER-IP
-```
-
-Leave that window open, then go to **http://localhost:3001** in your browser. (Port 3001
-is used so it doesn't clash with the bot on your laptop, which uses 3000.)
-
-**Option B — open on the internet (any device, e.g. your phone).**
-Set `HOST=0.0.0.0` in `private.env`, then run `sudo systemctl restart meme-bot`. Now open
-the port in **two** places:
-
-1. On the Oracle website: Instance → Subnet → Security List → **Add Ingress Rule**:
-   Source CIDR `0.0.0.0/0`, IP Protocol `TCP`, Destination port `3000`.
-2. On the server:
-   ```
-   sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 3000 -j ACCEPT
-   sudo netfilter-persistent save
-   ```
-
-Then go to **http://YOUR-SERVER-IP:3000**. The bot refuses to start in this mode if no
-password is set. After 5 wrong passwords from one address, that address is locked out
-for 15 minutes.
-
-## 8. Weekly backup to GitHub (a token for the server)
-
-Every week, after the Lab runs, the bot backs up its reports, trades and a compact Recorder
-export to your **separate, private** GitHub repository `meme-bot-backups`. (You created it
-when the backup was first set up on the laptop. If not, see "Creating the backup repository"
-below.) On the laptop it uses your normal GitHub sign-in. The server has no such sign-in, so
-it needs a **token**: a password that can do only one thing, which is write to `meme-bot-backups`.
-
-**Make the token (in your browser, on the laptop):**
-
-1. Go to **https://github.com/settings/personal-access-tokens/new**
-   (or: your picture top right → **Settings** → **Developer settings** → **Personal access
-   tokens** → **Fine-grained tokens** → **Generate new token**).
-2. **Token name:** `meme-bot server backup`
-3. **Expiration:** choose **Custom** and pick a date after you're back, e.g. **31 March 2027**.
-   (When it expires, backups stop working and the Paper Trading page shows "last try failed".)
-4. **Resource owner:** your own account.
-5. **Repository access:** choose **Only select repositories**, then pick **meme-bot-backups**
-   only. Do **not** pick the code repository or "All repositories".
-6. **Permissions** → **Repository permissions** → **Contents** → set to **Read and write**.
-   Leave everything else as it is. GitHub adds "Metadata: Read-only" by itself; that's normal.
-7. Click **Generate token**. Copy the token (it starts with `github_pat_`). GitHub shows it
-   **only once**. Don't save it in a file on the laptop and don't send it to anyone,
-   including Claude. Paste it straight into the server in the next step.
-
-**Put it on the server (on the server):**
-
-```
-cd ~/meme-bot
-nano private.env
-```
-
-Add these two lines at the end. Put your own token after the `=`, and your GitHub name (the
-name in your code repository's address, e.g. `github.com/YOUR-GITHUB-NAME/meme-bot`) in the
-second line:
-
-```
-BACKUP_GITHUB_TOKEN=github_pat_paste-your-token-here
-BACKUP_REPO=YOUR-GITHUB-NAME/meme-bot-backups
-```
-
-Save with **Ctrl + O**, **Enter**, then exit with **Ctrl + X**. Then run:
-
-```
-chmod 600 private.env
-sudo systemctl restart meme-bot
-```
-
-**Test it:** open the Paper Trading page (step 7), scroll to **Backup**, and press **Back up now**.
-After a minute or two it should show "Last successful backup: <today's time>", signed in
-with "token from private.env". If it says the token was not accepted, make a new one
-(steps 1-7) and replace the line in `private.env`.
-
-The token is only read from `private.env`. It is never written to the backup, the logs or
-the page. To stop the server's backups at any time, delete the token on the GitHub page from
-step 1 (**Delete**).
-
-**Creating the backup repository (only if it doesn't exist yet):** on github.com click **+**
-(top right) → **New repository** → Repository name `meme-bot-backups` → choose **Private** →
-leave "Add a README", ".gitignore" and "license" **off** → **Create repository**.
-
-## 9. Final check before you leave
-
-Run this on the server once everything is set up:
-
-```
-cd ~/meme-bot && npm run check-ready
-```
-
-It tests the programs, settings and safety rules, the password, disk space and memory, every data
-source and its backup, the clock, the GitHub backup sign-in, the automatic start, and it runs
-the self-repair simulations (a dead data source, frozen parts, a full disk). At the end it says
-**READY** or **NOT READY**, and for every FAIL line what to do. Fix the FAIL lines and run it
-again until it says READY. WARN lines are worth a look but don't stop the bot.
-
-## Everyday commands (on the server)
-
-| What | Command |
-|---|---|
-| Is it running? | `sudo systemctl status meme-bot` |
-| See live messages | `tail -f ~/meme-bot/data/logs/bot-$(date +%F).log` (Ctrl + C to leave) |
-| Is everything ready to run alone? | `cd ~/meme-bot && npm run check-ready` (PASS/FAIL list, 3-5 minutes) |
-| Restart (e.g. after changing the password) | `sudo systemctl restart meme-bot` |
-| Stop it | `sudo systemctl stop meme-bot` |
-| Stop it from starting at boot | `sudo systemctl disable meme-bot` |
-
-## Updating to a newer version of the bot
-
-Repeat steps 1 and 2 on your laptop, then run this on the server:
-
-```
-unzip -o ~/meme-bot.zip -d ~/meme-bot && sudo systemctl restart meme-bot
-```
-
-Your `private.env` and the `data` folder (trades and wallet history) are kept, because
-the package never contains them.
+## Building a new server from scratch
+Repeat steps 0-8 above with the new address. Copy `data/` from the old server (or restore
+from the `meme-bot-backups` repository: `paper/` and `reports/` folders, and the `recorder`
+branch for the Recorder export).
